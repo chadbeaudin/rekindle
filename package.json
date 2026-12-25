@@ -1,0 +1,29 @@
+{
+  "name": "rekindle",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:server && npm run build:extension",
+    "build:server": "tsc -p tsconfig.json",
+    "build:extension": "esbuild extension/src/background.ts extension/src/popup.ts --bundle --format=esm --outdir=extension/dist --target=chrome120",
+    "start": "node dist/server/src/index.js",
+    "dev": "tsx watch server/src/index.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.extension.json"
+  },
+  "dependencies": {
+    "node-cron": "^4.0.7",
+    "node-html-parser": "^7.0.1",
+    "nodemailer": "^7.0.3"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.320",
+    "@types/node": "^22.15.3",
+    "@types/nodemailer": "^6.4.17",
+    "esbuild": "^0.25.4",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

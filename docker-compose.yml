@@ -1,0 +1,11 @@
+services:
+  rekindle:
+    build: .
+    container_name: rekindle
+    restart: unless-stopped
+    ports:
+      - "3456:3456"
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
