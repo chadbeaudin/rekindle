@@ -6,9 +6,9 @@
   "scripts": {
     "build": "npm run build:server && npm run build:extension",
     "build:server": "tsc -p tsconfig.json",
-    "build:extension": "esbuild extension/src/background.ts extension/src/popup.ts --bundle --format=esm --outdir=extension/dist --target=chrome120",
-    "start": "node dist/server/src/index.js",
-    "dev": "tsx watch server/src/index.ts",
+    "build:extension": "node --env-file-if-exists=.env scripts/build-extension.mjs",
+    "start": "node --env-file-if-exists=.env dist/server/src/index.js",
+    "dev": "tsx watch --env-file-if-exists=.env server/src/index.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.extension.json"
   },

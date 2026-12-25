@@ -79,6 +79,17 @@ describe('HTTP API integration', () => {
     expect(list).toHaveLength(1);
     expect(list[0].bookTitle).toBe('Designing Data-Intensive Applications');
 
+    const getSettings = await fetch(`${baseUrl}/api/settings`, { headers: authHeaders });
+    expect(await getSettings.json()).toEqual({ digestCount: 2 });
+
+    const setSettings = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ digestCount: 3 }),
+    });
+    expect(setSettings.status).toBe(200);
+    expect(await setSettings.json()).toEqual({ digestCount: 3 });
+
     const digestRes = await fetch(`${baseUrl}/api/digest/send`, {
       method: 'POST',
       headers: authHeaders,

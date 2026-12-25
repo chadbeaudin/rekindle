@@ -1,18 +1,19 @@
+import { DEFAULT_API_TOKEN, DEFAULT_SERVER_URL } from './defaults';
 import { syncKindleToRekindle, type ExtensionSettings, type SyncStatus } from './sync';
 
 const ALARM_NAME = 'rekindle-periodic-sync';
 
 const DEFAULT_SETTINGS: ExtensionSettings = {
-  serverUrl: 'http://localhost:3456',
-  apiToken: '',
+  serverUrl: DEFAULT_SERVER_URL,
+  apiToken: DEFAULT_API_TOKEN,
   intervalHours: 6,
 };
 
 async function getSettings(): Promise<ExtensionSettings> {
-  const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+  const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
   return {
     serverUrl: String(stored.serverUrl || DEFAULT_SETTINGS.serverUrl),
-    apiToken: String(stored.apiToken || ''),
+    apiToken: String(stored.apiToken || DEFAULT_SETTINGS.apiToken),
     intervalHours: Math.max(1, Number(stored.intervalHours || DEFAULT_SETTINGS.intervalHours)),
   };
 }

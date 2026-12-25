@@ -277,6 +277,25 @@ export class HighlightStore {
     };
   }
 
+  getDigestCount(fallback: number): number {
+    const row = this.db.prepare("SELECT value FROM sync_meta WHERE key = 'digest_count'").get() as
+      | { value: string }
+      | undefined;
+    const parsed = row ? Number(row.value) : NaN;
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 50 ? parsed : fallback;
+  }
+
+  setDigestCount(count: number): number {
+    const clamped = Math.min(50, Math.max(1, Math.round(count)));
+    this.db
+      .prepare(`
+        INSERT INTO sync_meta (key, value) VALUES ('digest_count', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `)
+      .run(String(clamped));
+    return clamped;
+  }
+
   close(): void {
     this.db.close();
   }

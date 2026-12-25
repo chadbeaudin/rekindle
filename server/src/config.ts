@@ -69,7 +69,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     apiToken: env.API_TOKEN ?? '',
     dbPath: env.DB_PATH || './data/rekindle.db',
     digestCron: env.DIGEST_CRON || '0 8 * * *',
-    digestCount: Math.max(1, Number(env.DIGEST_COUNT || 5)),
+    digestCount: Math.max(1, Number(env.DIGEST_COUNT || 3)),
     timezone: env.TZ,
     email,
     telegram,

@@ -36,7 +36,8 @@ describe('digest formatters', () => {
 
     const tg = formatTelegramMessages(sampleHighlights);
     expect(tg).toHaveLength(1);
-    expect(tg[0]).toContain('&lt;while thinking about it&gt;');
+    expect(tg[0]).toContain('<blockquote>Nothing in life is as important as you think it is &lt;while thinking about it&gt;.</blockquote>');
+    expect(tg[0]).toContain('<b>Thinking, Fast &amp; Slow</b> — Daniel Kahneman');
   });
 
   it('splits oversized Telegram digests into multiple chunks under 4096 chars', () => {

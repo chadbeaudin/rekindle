@@ -1,3 +1,4 @@
+import { DEFAULT_API_TOKEN, DEFAULT_SERVER_URL } from './defaults';
 import type { SyncStatus } from './sync';
 
 const serverUrlInput = document.getElementById('serverUrl') as HTMLInputElement;
@@ -21,32 +22,43 @@ function renderStatus(status?: SyncStatus): void {
   statusEl.className = `status ${status.state}`;
 }
 
+async function saveSettings(): Promise<void> {
+  await chrome.storage.local.set({
+    serverUrl: serverUrlInput.value.trim(),
+    apiToken: apiTokenInput.value.trim(),
+    intervalHours: Math.max(1, Number(intervalInput.value) || 6),
+  });
+}
+
 async function init(): Promise<void> {
-  const settings = await chrome.storage.sync.get({
-    serverUrl: 'http://localhost:3456',
-    apiToken: '',
+  const settings = await chrome.storage.local.get({
+    serverUrl: DEFAULT_SERVER_URL,
+    apiToken: DEFAULT_API_TOKEN,
     intervalHours: 6,
   });
-  serverUrlInput.value = String(settings.serverUrl);
-  apiTokenInput.value = String(settings.apiToken);
-  intervalInput.value = String(settings.intervalHours);
+  serverUrlInput.value = String(settings.serverUrl || DEFAULT_SERVER_URL);
+  apiTokenInput.value = String(settings.apiToken || DEFAULT_API_TOKEN);
+  intervalInput.value = String(settings.intervalHours || 6);
 
   const local = await chrome.storage.local.get('syncStatus');
   renderStatus(local.syncStatus as SyncStatus | undefined);
 }
 
-saveBtn.addEventListener('click', async () => {
-  await chrome.storage.sync.set({
-    serverUrl: serverUrlInput.value.trim(),
-    apiToken: apiTokenInput.value.trim(),
-    intervalHours: Math.max(1, Number(intervalInput.value) || 6),
+for (const input of [serverUrlInput, apiTokenInput, intervalInput]) {
+  input.addEventListener('input', () => {
+    void saveSettings();
   });
+}
+
+saveBtn.addEventListener('click', async () => {
+  await saveSettings();
   await chrome.runtime.sendMessage({ type: 'UPDATE_SCHEDULE' });
   renderStatus({ state: 'ok', message: 'Settings saved.' });
 });
 
 syncBtn.addEventListener('click', async () => {
   syncBtn.disabled = true;
+  await saveSettings();
   renderStatus({ state: 'syncing', message: 'Syncing Kindle notebook...' });
   const status = (await chrome.runtime.sendMessage({ type: 'SYNC_NOW' })) as SyncStatus;
   renderStatus(status);

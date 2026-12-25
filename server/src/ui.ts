@@ -33,7 +33,11 @@ export function renderUiHtml(requiresAuth: boolean): string {
       <h1>Rekindle</h1>
       <div class="stats" id="stats">Loading...</div>
     </div>
-    <div style="display:flex;gap:8px;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <label style="font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+        Daily
+        <input id="digestCount" type="number" min="1" max="50" value="3" style="width:64px;min-width:64px;flex:0;padding:8px 10px;" />
+      </label>
       ${requiresAuth ? '<button id="tokenBtn">API Token</button>' : ''}
       <button class="primary" id="digestBtn">Send Digest Now</button>
     </div>
@@ -118,8 +122,24 @@ export function renderUiHtml(requiresAuth: boolean): string {
         st.textContent = 'Failed: ' + e.message;
       }
     });
+    async function loadSettings() {
+      const s = await api('/api/settings');
+      document.getElementById('digestCount').value = s.digestCount;
+    }
+    document.getElementById('digestCount').addEventListener('change', async (e) => {
+      const val = Number(e.target.value);
+      if (!val || val < 1 || val > 50) return;
+      const st = document.getElementById('status');
+      try {
+        const saved = await api('/api/settings', { method: 'POST', body: JSON.stringify({ digestCount: val }) });
+        e.target.value = saved.digestCount;
+        st.textContent = 'Daily digest count set to ' + saved.digestCount + '.';
+      } catch (err) {
+        st.textContent = 'Failed to save setting: ' + err.message;
+      }
+    });
     async function init() {
-      try { await Promise.all([loadBooks(), load()]); }
+      try { await Promise.all([loadSettings(), loadBooks(), load()]); }
       catch (e) { document.getElementById('status').textContent = 'Error: ' + e.message; }
     }
     init();

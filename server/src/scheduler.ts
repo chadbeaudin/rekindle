@@ -14,7 +14,7 @@ export function startScheduler(
     cronExpression,
     async () => {
       try {
-        const result = await runDigest(store, notifiers, count);
+        const result = await runDigest(store, notifiers, store.getDigestCount(count));
         console.log('[rekindle] scheduled digest:', JSON.stringify(result));
       } catch (err) {
         console.error('[rekindle] scheduled digest failed:', err);

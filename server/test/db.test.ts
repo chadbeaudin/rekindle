@@ -102,4 +102,12 @@ describe('HighlightStore', () => {
     expect(store.listBooks()).toHaveLength(2);
     expect(store.getStats().totalHighlights).toBe(2);
   });
+
+  it('persists and clamps digestCount setting with fallback', () => {
+    expect(store.getDigestCount(3)).toBe(3);
+    expect(store.setDigestCount(7)).toBe(7);
+    expect(store.getDigestCount(3)).toBe(7);
+    expect(store.setDigestCount(999)).toBe(50);
+    expect(store.getDigestCount(3)).toBe(50);
+  });
 });

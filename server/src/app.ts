@@ -108,6 +108,11 @@ export function createAppServer({ config, store, notifiers }: AppDependencies): 
 
     if (url.pathname.startsWith('/api/')) {
       if (!isAuthorized(req, config.apiToken)) {
+        const header = req.headers.authorization;
+        const providedLen = header?.startsWith('Bearer ') ? header.slice(7).length : 0;
+        console.log(
+          `[rekindle] 401 ${method} ${url.pathname} (hasAuth=${Boolean(header)}, providedLen=${providedLen}, expectedLen=${config.apiToken.length})`,
+        );
         sendJson(res, 401, { error: 'Unauthorized' });
         return;
       }
@@ -121,6 +126,9 @@ export function createAppServer({ config, store, notifiers }: AppDependencies): 
             return;
           }
           const result = store.syncBooks(books);
+          console.log(
+            `[rekindle] sync: ${result.booksSynced} books (+${result.highlightsAdded} highlights, total ${result.totalHighlights})`,
+          );
           sendJson(res, 200, result);
           return;
         }
@@ -144,8 +152,25 @@ export function createAppServer({ config, store, notifiers }: AppDependencies): 
           return;
         }
 
+        if (method === 'GET' && url.pathname === '/api/settings') {
+          sendJson(res, 200, { digestCount: store.getDigestCount(config.digestCount) });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/api/settings') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const count = Number(body.digestCount);
+          if (!Number.isFinite(count) || count < 1 || count > 50) {
+            sendJson(res, 400, { error: 'digestCount must be between 1 and 50' });
+            return;
+          }
+          const saved = store.setDigestCount(count);
+          sendJson(res, 200, { digestCount: saved });
+          return;
+        }
+
         if (method === 'POST' && url.pathname === '/api/digest/send') {
-          const result = await runDigest(store, notifiers, config.digestCount);
+          const result = await runDigest(store, notifiers, store.getDigestCount(config.digestCount));
           sendJson(res, 200, result);
           return;
         }
