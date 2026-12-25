@@ -57,12 +57,27 @@ export function renderUiHtml(requiresAuth: boolean): string {
       const t = getToken();
       return t ? { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
     };
+    let tokenPromptPromise = null;
+    function requestToken(previousToken) {
+      if (getToken() && getToken() !== previousToken) return Promise.resolve(getToken());
+      if (!tokenPromptPromise) {
+        tokenPromptPromise = Promise.resolve().then(() => {
+          const entered = prompt('Enter Rekindle API_TOKEN:');
+          if (entered && entered.trim()) {
+            localStorage.setItem('rekindle_token', entered.trim());
+            return entered.trim();
+          }
+          return '';
+        }).finally(() => { tokenPromptPromise = null; });
+      }
+      return tokenPromptPromise;
+    }
     async function api(path, opts = {}) {
+      const usedToken = getToken();
       const res = await fetch(path, { ...opts, headers: { ...headers(), ...(opts.headers || {}) } });
       if (res.status === 401 && requiresAuth) {
-        const entered = prompt('Enter Rekindle API_TOKEN:');
-        if (entered) {
-          localStorage.setItem('rekindle_token', entered.trim());
+        const nextToken = await requestToken(usedToken);
+        if (nextToken && nextToken !== usedToken) {
           return api(path, opts);
         }
       }
