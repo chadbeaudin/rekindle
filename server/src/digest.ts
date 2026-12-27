@@ -1,4 +1,7 @@
-import type { HighlightStore, HighlightWithBook } from './db.js';
+import type { AppConfig } from './config.js';
+import type { HighlightStore, HighlightWithBook, UserRecord } from './db.js';
+import { EmailNotifier } from './notifiers/email.js';
+import { TelegramNotifier } from './notifiers/telegram.js';
 import type { Notifier } from './notifiers/types.js';
 
 export interface DeliveryResult {
@@ -94,18 +97,20 @@ export function formatTelegramMessages(highlights: HighlightWithBook[]): string[
   return chunks;
 }
 
-const SMS_MAX_LENGTH = 1500;
-
-export function formatSms(highlights: HighlightWithBook[]): string {
-  const body = highlights
-    .map((h) => `"${h.text}" — ${h.bookTitle}`)
-    .join('\n\n');
-  if (body.length <= SMS_MAX_LENGTH) return body;
-  return `${body.slice(0, SMS_MAX_LENGTH - 1)}…`;
+export function buildNotifiersForUser(config: AppConfig, user: UserRecord): Notifier[] {
+  const list: Notifier[] = [];
+  if (config.email && user.emailEnabled && user.emailTo) {
+    list.push(new EmailNotifier(config.email, user.emailTo));
+  }
+  if (config.telegram && user.telegramEnabled && user.telegramChatId) {
+    list.push(new TelegramNotifier(config.telegram.botToken, user.telegramChatId));
+  }
+  return list;
 }
 
 export async function runDigest(
   store: HighlightStore,
+  userId: string,
   notifiers: Notifier[],
   count: number,
 ): Promise<DigestRunResult> {
@@ -113,7 +118,7 @@ export async function runDigest(
     return { highlightsSent: 0, results: [] };
   }
 
-  const highlights = store.pickDigestHighlights(count);
+  const highlights = store.pickDigestHighlights(userId, count);
   if (highlights.length === 0) {
     return { highlightsSent: 0, results: [] };
   }

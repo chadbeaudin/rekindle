@@ -5,15 +5,15 @@
 <h1 align="center">Rekindle</h1>
 
 <p align="center">
-  Self-hosted Kindle highlights sync and daily digest over Telegram, Email, or SMS.
+  Self-hosted multi-user Kindle highlights sync and scheduled digests over Telegram and Email.
 </p>
 
 Rekindle replaces paid highlight-review services with a lightweight Node.js/SQLite container and a Manifest V3 Chrome extension:
 
 - **No USB cable or manual exports:** the Chrome extension rides your existing Chrome session on `read.amazon.com/notebook` (read-only `GET` requests) and periodically syncs your library to your server.
-- **No repeats until you cycle through your library:** daily digests pick randomly from your least-recently-sent highlights.
-- **Flexible delivery:** enable any combination of **Telegram**, **Email (SMTP)**, and **SMS (Twilio)**.
-- **Built-in web UI:** search highlights, filter by book, adjust your daily highlight count, and trigger a digest on demand.
+- **Multi-user ready:** one server hosts isolated libraries and schedules for you and friends; generate an Access Password per user from the admin **Users** panel.
+- **Built-in setup tutorial:** the Chrome extension walks each user through connecting their account, linking Telegram (one click) or Email, picking a schedule (`Every day`, `Every 3 days`, `Every week`, `Paused`), and syncing Kindle.
+- **No repeats until you cycle through your library:** digests pick randomly from each user's least-recently-sent highlights.
 
 ## 1. Deploy the Server
 
@@ -80,11 +80,10 @@ Generate a strong `API_TOKEN` with `openssl rand -hex 24`.
 | `DIGEST_COUNT` | No | `3` | Default highlights per digest (can also be changed in the web UI). |
 | `TZ` | No | System TZ | Timezone for `DIGEST_CRON` (e.g. `America/Denver`). |
 
-Enable one or more delivery channels:
+Enable one or both shared delivery channels on the server (each user then picks Telegram, Email, or both in their Chrome extension):
 
-- **Telegram:** Message `@BotFather` -> `/newbot` to get `TELEGRAM_BOT_TOKEN`. Open your new bot in Telegram and send it any message, then fetch `https://api.telegram.org/bot<TOKEN>/getUpdates` to copy your numeric `chat.id` into `TELEGRAM_CHAT_ID`.
-- **Email (SMTP):** Set `SMTP_HOST`, `SMTP_PORT` (`587`), `SMTP_SECURE` (`false` for STARTTLS, `true` for 465), `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM`, and `EMAIL_TO`.
-- **SMS (Twilio):** Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM`, and `TWILIO_TO` (E.164 format, e.g. `+15551234567`).
+- **Telegram:** Message `@BotFather` -> `/newbot` to get `TELEGRAM_BOT_TOKEN`. Users link their own Telegram in one click inside the Chrome extension tutorial (`Open Telegram Bot` -> tap **Start** -> `Verify Connection`).
+- **Email (SMTP):** Set `SMTP_HOST`, `SMTP_PORT` (`587`), `SMTP_SECURE` (`false` for STARTTLS, `true` for 465), `SMTP_USER`, `SMTP_PASS`, and `EMAIL_FROM`. Users enter their own recipient address in the extension or web UI.
 
 ## 3. Install the Chrome Extension
 

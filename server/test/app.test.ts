@@ -13,17 +13,20 @@ describe('HTTP API integration', () => {
 
   beforeEach(async () => {
     store = new HighlightStore(':memory:');
+    store.ensureAdminUser({ token: 'admin-secret' });
     sendSpy = vi.fn().mockResolvedValue(undefined);
     const notifier: Notifier = { name: 'telegram', send: sendSpy };
     const config: AppConfig = {
       port: 0,
-      apiToken: 'test-secret',
+      apiToken: 'admin-secret',
       dbPath: ':memory:',
       digestCron: '0 8 * * *',
-      digestCount: 2,
+      digestCount: 3,
+      digestFrequency: 'daily',
+      email: { host: 'smtp.test', port: 587, secure: false, user: '', pass: '', from: 'a@b.com' },
     };
 
-    const server = createAppServer({ config, store, notifiers: [notifier] });
+    const server = createAppServer({ config, store, notifierFactory: () => [notifier] });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -36,67 +39,95 @@ describe('HTTP API integration', () => {
   });
 
   it('enforces bearer auth on /api/* and serves health and UI publicly', async () => {
-    const health = await fetch(`${baseUrl}/health`);
-    expect(health.status).toBe(200);
-
-    const ui = await fetch(`${baseUrl}/`);
-    expect(ui.status).toBe(200);
-    expect(await ui.text()).toContain('Rekindle');
-
-    const unauth = await fetch(`${baseUrl}/api/stats`);
-    expect(unauth.status).toBe(401);
+    expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/stats`)).status).toBe(401);
   });
 
-  it('syncs highlights, queries them, and sends a digest end-to-end', async () => {
-    const authHeaders = {
-      Authorization: 'Bearer test-secret',
+  it('supports admin user creation, isolated per-user sync, settings, and digest delivery', async () => {
+    const adminHeaders = {
+      Authorization: 'Bearer admin-secret',
       'Content-Type': 'application/json',
     };
 
+    const createRes = await fetch(`${baseUrl}/api/admin/users`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ username: 'Chad' }),
+    });
+    expect(createRes.status).toBe(201);
+    const jamie = (await createRes.json()) as { id: string; username: string; token: string };
+    expect(jamie.username).toBe('chad');
+
+    const dupRes = await fetch(`${baseUrl}/api/admin/users`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ username: 'chad' }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    const jamieHeaders = {
+      Authorization: `Bearer ${jamie.token}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Non-admin cannot access admin endpoints
+    expect((await fetch(`${baseUrl}/api/admin/users`, { headers: jamieHeaders })).status).toBe(403);
+
+    // User checks /api/me and updates settings
+    const meRes = await fetch(`${baseUrl}/api/me`, { headers: jamieHeaders });
+    expect(meRes.status).toBe(200);
+    const me = await meRes.json();
+    expect(me.user.username).toBe('chad');
+    expect(me.capabilities.emailAvailable).toBe(true);
+
+    const setRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: jamieHeaders,
+      body: JSON.stringify({
+        digestCount: 4,
+        digestFrequency: 'every_3_days',
+        emailEnabled: true,
+        emailTo: 'jamie@example.com',
+      }),
+    });
+    expect(setRes.status).toBe(200);
+    expect(await setRes.json()).toMatchObject({
+      digestCount: 4,
+      digestFrequency: 'every_3_days',
+      emailEnabled: true,
+      emailTo: 'jamie@example.com',
+    });
+
+    // Jamie syncs highlights; admin should not see them
     const syncRes = await fetch(`${baseUrl}/api/sync`, {
       method: 'POST',
-      headers: authHeaders,
+      headers: jamieHeaders,
       body: JSON.stringify({
         books: [
           {
             asin: 'B099',
             title: 'Designing Data-Intensive Applications',
             author: 'Martin Kleppmann',
-            highlights: [
-              { text: 'Reliability means continuing to work correctly even when things go wrong.' },
-            ],
+            highlights: [{ text: 'Reliability means continuing to work correctly.' }],
           },
         ],
       }),
     });
     expect(syncRes.status).toBe(200);
-    const syncData = await syncRes.json();
-    expect(syncData.highlightsAdded).toBe(1);
 
-    const listRes = await fetch(`${baseUrl}/api/highlights?q=Reliability`, { headers: authHeaders });
-    expect(listRes.status).toBe(200);
-    const list = await listRes.json();
-    expect(list).toHaveLength(1);
-    expect(list[0].bookTitle).toBe('Designing Data-Intensive Applications');
+    const jamieList = await (await fetch(`${baseUrl}/api/highlights`, { headers: jamieHeaders })).json();
+    const adminList = await (await fetch(`${baseUrl}/api/highlights`, { headers: adminHeaders })).json();
+    expect(jamieList).toHaveLength(1);
+    expect(adminList).toHaveLength(0);
 
-    const getSettings = await fetch(`${baseUrl}/api/settings`, { headers: authHeaders });
-    expect(await getSettings.json()).toEqual({ digestCount: 2 });
-
-    const setSettings = await fetch(`${baseUrl}/api/settings`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({ digestCount: 3 }),
-    });
-    expect(setSettings.status).toBe(200);
-    expect(await setSettings.json()).toEqual({ digestCount: 3 });
-
+    // Jamie triggers digest
     const digestRes = await fetch(`${baseUrl}/api/digest/send`, {
       method: 'POST',
-      headers: authHeaders,
+      headers: jamieHeaders,
     });
     expect(digestRes.status).toBe(200);
-    const digest = await digestRes.json();
-    expect(digest.highlightsSent).toBe(1);
+    expect((await digestRes.json()).highlightsSent).toBe(1);
     expect(sendSpy).toHaveBeenCalledOnce();
   });
 });

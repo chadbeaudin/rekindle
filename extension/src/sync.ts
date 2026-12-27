@@ -79,14 +79,14 @@ export async function syncKindleToRekindle(
   const baseUrl = settings.serverUrl.replace(/\/+$/, '');
 
   if (!baseUrl) {
-    return { state: 'error', message: 'Set your Rekindle server URL first.' };
+    return { state: 'error', message: 'Enter your Rekindle Web Address first.' };
   }
 
   const library = await fetchNotebookHtml(NOTEBOOK_URL, fetchImpl);
   if (isLoggedOutHtml(library.html, library.finalUrl)) {
     return {
       state: 'logged_out',
-      message: 'Sign in to read.amazon.com/notebook in Chrome, then retry.',
+      message: 'Please sign in to read.amazon.com/notebook in Chrome, then try again.',
     };
   }
 
@@ -118,8 +118,11 @@ export async function syncKindleToRekindle(
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      return { state: 'error', message: 'Access Password was rejected. Check that it matches your server.' };
+    }
     const text = await res.text();
-    return { state: 'error', message: `Server returned ${res.status}: ${text}` };
+    return { state: 'error', message: `Could not reach server (${res.status}): ${text}` };
   }
 
   const result = (await res.json()) as {
@@ -132,7 +135,10 @@ export async function syncKindleToRekindle(
 
   return {
     state: 'ok',
-    message: `Synced ${result.booksSynced} books (+${result.highlightsAdded} new highlights)`,
+    message:
+      result.highlightsAdded > 0
+        ? `Synced ${result.booksSynced} books (+${result.highlightsAdded} new highlights)`
+        : `Up to date (${result.totalBooks} books, ${result.totalHighlights} highlights)`,
     lastSyncAt: result.syncedAt,
     totalBooks: result.totalBooks,
     totalHighlights: result.totalHighlights,

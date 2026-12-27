@@ -1,25 +1,30 @@
 import { loadConfig } from './config.js';
 import { HighlightStore } from './db.js';
-import { EmailNotifier } from './notifiers/email.js';
-import { SmsNotifier } from './notifiers/sms.js';
-import { TelegramNotifier } from './notifiers/telegram.js';
-import type { Notifier } from './notifiers/types.js';
 import { createAppServer } from './app.js';
 import { startScheduler } from './scheduler.js';
+import { TelegramLinker } from './telegram-linker.js';
 
 const config = loadConfig();
 const store = new HighlightStore(config.dbPath);
+store.ensureAdminUser({
+  token: config.apiToken,
+  defaultDigestCount: config.digestCount,
+  defaultDigestFrequency: config.digestFrequency,
+  defaultEmailTo: config.email?.defaultTo,
+  defaultTelegramChatId: config.telegram?.defaultChatId,
+});
 
-const notifiers: Notifier[] = [];
-if (config.email) notifiers.push(new EmailNotifier(config.email));
-if (config.telegram) notifiers.push(new TelegramNotifier(config.telegram));
-if (config.sms) notifiers.push(new SmsNotifier(config.sms));
+const telegramLinker = config.telegram
+  ? new TelegramLinker(config.telegram.botToken, store)
+  : undefined;
 
-const server = createAppServer({ config, store, notifiers });
-const task = startScheduler(config.digestCron, store, notifiers, config.digestCount, config.timezone);
+const server = createAppServer({ config, store, telegramLinker });
+const task = startScheduler(config, store);
 
 server.listen(config.port, () => {
-  const channels = notifiers.map((n) => n.name).join(', ') || 'none';
+  const channels = [config.email ? 'email' : null, config.telegram ? 'telegram' : null]
+    .filter(Boolean)
+    .join(', ') || 'none';
   console.log(`[rekindle] listening on :${config.port} (channels: ${channels}, cron: "${config.digestCron}")`);
 });
 

@@ -1,7 +1,65 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+export type DigestFrequency = 'daily' | 'every_3_days' | 'weekly' | 'paused';
+
+export const VALID_DIGEST_FREQUENCIES: readonly DigestFrequency[] = [
+  'daily',
+  'every_3_days',
+  'weekly',
+  'paused',
+];
+
+export function isDigestFrequency(value: unknown): value is DigestFrequency {
+  return typeof value === 'string' && (VALID_DIGEST_FREQUENCIES as readonly string[]).includes(value);
+}
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  name: string;
+  token: string;
+  isAdmin: boolean;
+  digestCount: number;
+  digestFrequency: DigestFrequency;
+  lastDigestAt: string | null;
+  lastSyncAt: string | null;
+  emailEnabled: boolean;
+  emailTo: string | null;
+  telegramEnabled: boolean;
+  telegramChatId: string | null;
+  telegramLinkCode: string | null;
+  createdAt: string;
+}
+
+export interface UserSummary {
+  id: string;
+  username: string;
+  name: string;
+  token: string;
+  isAdmin: boolean;
+  totalBooks: number;
+  totalHighlights: number;
+  digestCount: number;
+  digestFrequency: DigestFrequency;
+  emailEnabled: boolean;
+  emailTo: string | null;
+  telegramEnabled: boolean;
+  telegramConnected: boolean;
+  lastSyncAt: string | null;
+  createdAt: string;
+}
+
+export interface UserSettingsPatch {
+  digestCount?: number;
+  digestFrequency?: DigestFrequency;
+  emailEnabled?: boolean;
+  emailTo?: string | null;
+  telegramEnabled?: boolean;
+  telegramChatId?: string | null;
+}
 
 export interface SyncHighlightInput {
   text: string;
@@ -53,11 +111,38 @@ export interface Stats {
   lastSyncAt: string | null;
 }
 
-export function highlightId(bookAsin: string, text: string, location?: string | null): string {
+export interface AdminSeedOptions {
+  token: string;
+  defaultDigestCount?: number;
+  defaultDigestFrequency?: DigestFrequency;
+  defaultEmailTo?: string;
+  defaultTelegramChatId?: string;
+}
+
+export const ADMIN_USER_ID = 'admin';
+export const USERNAME_RE = /^[a-z0-9_-]{2,32}$/;
+
+export function normalizeUsername(input: string): string {
+  return input.trim().toLowerCase();
+}
+
+export function highlightId(
+  userId: string,
+  bookAsin: string,
+  text: string,
+  location?: string | null,
+): string {
   return createHash('sha256')
-    .update(`${bookAsin}|${text.trim()}|${(location ?? '').trim()}`)
+    .update(`${userId}|${bookAsin}|${text.trim()}|${(location ?? '').trim()}`)
     .digest('hex')
     .slice(0, 24);
+}
+
+function safeTokenMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 export class HighlightStore {
@@ -72,61 +157,419 @@ export class HighlightStore {
     this.migrate();
   }
 
+  private tableExists(name: string): boolean {
+    const row = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(name) as { name: string } | undefined;
+    return Boolean(row);
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === column);
+  }
+
   private migrate(): void {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS books (
-        asin TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        author TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS highlights (
+      CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
-        book_asin TEXT NOT NULL REFERENCES books(asin) ON DELETE CASCADE,
-        text TEXT NOT NULL,
-        note TEXT,
-        location TEXT,
-        color TEXT,
-        created_at TEXT NOT NULL,
-        last_sent_at TEXT,
-        send_count INTEGER NOT NULL DEFAULT 0
+        username TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        digest_count INTEGER NOT NULL DEFAULT 3,
+        digest_frequency TEXT NOT NULL DEFAULT 'daily',
+        last_digest_at TEXT,
+        last_sync_at TEXT,
+        email_enabled INTEGER NOT NULL DEFAULT 0,
+        email_to TEXT,
+        telegram_enabled INTEGER NOT NULL DEFAULT 0,
+        telegram_chat_id TEXT,
+        telegram_link_code TEXT UNIQUE,
+        created_at TEXT NOT NULL
       );
-
-      CREATE INDEX IF NOT EXISTS idx_highlights_book ON highlights(book_asin);
-      CREATE INDEX IF NOT EXISTS idx_highlights_digest ON highlights(send_count, last_sent_at);
 
       CREATE TABLE IF NOT EXISTS sync_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
     `);
+
+    if (!this.hasColumn('users', 'username')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN username TEXT');
+      this.db.exec("UPDATE users SET username = LOWER(id) WHERE username IS NULL");
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)');
+    }
+
+    const needsV1Migration = this.tableExists('books') && !this.hasColumn('books', 'user_id');
+
+    if (needsV1Migration) {
+      this.migrateFromSingleUser();
+      return;
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS books (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        asin TEXT NOT NULL,
+        title TEXT NOT NULL,
+        author TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, asin)
+      );
+
+      CREATE TABLE IF NOT EXISTS highlights (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        book_asin TEXT NOT NULL,
+        text TEXT NOT NULL,
+        note TEXT,
+        location TEXT,
+        color TEXT,
+        created_at TEXT NOT NULL,
+        last_sent_at TEXT,
+        send_count INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (user_id, book_asin) REFERENCES books(user_id, asin) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_highlights_user_book ON highlights(user_id, book_asin);
+      CREATE INDEX IF NOT EXISTS idx_highlights_user_digest ON highlights(user_id, send_count, last_sent_at);
+    `);
   }
 
-  syncBooks(books: SyncBookInput[]): SyncResult {
+  private migrateFromSingleUser(): void {
+    const now = new Date().toISOString();
+    const getMeta = (key: string): string | null => {
+      const row = this.db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(key) as
+        | { value: string }
+        | undefined;
+      return row?.value ?? null;
+    };
+
+    const digestCount = Number(getMeta('digest_count')) || 3;
+    const rawFreq = getMeta('digest_frequency');
+    const digestFrequency: DigestFrequency = isDigestFrequency(rawFreq) ? rawFreq : 'daily';
+    const lastDigestAt = getMeta('last_digest_at');
+    const lastSyncAt = getMeta('last_sync_at');
+
+    this.db.exec('PRAGMA foreign_keys = OFF; BEGIN;');
+    try {
+      this.db
+        .prepare(`
+          INSERT OR IGNORE INTO users (
+            id, username, name, token, is_admin, digest_count, digest_frequency,
+            last_digest_at, last_sync_at, created_at
+          ) VALUES (?, 'admin', 'Admin', ?, 1, ?, 'paused', ?, ?, ?)
+        `)
+        .run(
+          ADMIN_USER_ID,
+          randomBytes(24).toString('hex'),
+          digestCount,
+          lastDigestAt,
+          lastSyncAt,
+          now,
+        );
+
+      this.db.exec(`
+        ALTER TABLE books RENAME TO books_v1;
+        ALTER TABLE highlights RENAME TO highlights_v1;
+
+        CREATE TABLE books (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          asin TEXT NOT NULL,
+          title TEXT NOT NULL,
+          author TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, asin)
+        );
+
+        CREATE TABLE highlights (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          book_asin TEXT NOT NULL,
+          text TEXT NOT NULL,
+          note TEXT,
+          location TEXT,
+          color TEXT,
+          created_at TEXT NOT NULL,
+          last_sent_at TEXT,
+          send_count INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (user_id, book_asin) REFERENCES books(user_id, asin) ON DELETE CASCADE
+        );
+
+        INSERT INTO books (user_id, asin, title, author, updated_at)
+        SELECT '${ADMIN_USER_ID}', asin, title, author, updated_at FROM books_v1;
+      `);
+
+      const oldHighlights = this.db
+        .prepare(
+          'SELECT book_asin, text, note, location, color, created_at, last_sent_at, send_count FROM highlights_v1',
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      const insertNew = this.db.prepare(`
+        INSERT OR IGNORE INTO highlights (
+          id, user_id, book_asin, text, note, location, color, created_at, last_sent_at, send_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const h of oldHighlights) {
+        const asin = String(h.book_asin);
+        const text = String(h.text);
+        const location = h.location === null ? null : String(h.location);
+        const newId = highlightId(ADMIN_USER_ID, asin, text, location);
+        insertNew.run(
+          newId,
+          ADMIN_USER_ID,
+          asin,
+          text,
+          h.note === null ? null : String(h.note),
+          location,
+          h.color === null ? null : String(h.color),
+          String(h.created_at),
+          h.last_sent_at === null ? null : String(h.last_sent_at),
+          Number(h.send_count),
+        );
+      }
+
+      this.db.exec(`
+        DROP TABLE highlights_v1;
+        DROP TABLE books_v1;
+        CREATE INDEX IF NOT EXISTS idx_highlights_user_book ON highlights(user_id, book_asin);
+        CREATE INDEX IF NOT EXISTS idx_highlights_user_digest ON highlights(user_id, send_count, last_sent_at);
+        COMMIT;
+      `);
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  ensureAdminUser(opts: AdminSeedOptions): UserRecord {
+    const existing = this.getUserById(ADMIN_USER_ID);
+    const now = new Date().toISOString();
+    const token = opts.token || existing?.token || randomBytes(24).toString('hex');
+
+    if (!existing) {
+      this.db
+        .prepare(`
+          INSERT INTO users (
+            id, username, name, token, is_admin, digest_count, digest_frequency, created_at
+          ) VALUES (?, 'admin', 'Admin', ?, 1, ?, 'paused', ?)
+        `)
+        .run(ADMIN_USER_ID, token, opts.defaultDigestCount ?? 3, now);
+    } else if (opts.token && opts.token !== existing.token) {
+      this.db.prepare('UPDATE users SET token = ? WHERE id = ?').run(opts.token, ADMIN_USER_ID);
+    }
+
+    return this.getUserById(ADMIN_USER_ID)!;
+  }
+
+  createUser(usernameInput: string, nameInput?: string): UserRecord {
+    const username = normalizeUsername(usernameInput);
+    if (!USERNAME_RE.test(username)) {
+      throw new Error('Username must be 2-32 lowercase letters, numbers, hyphens, or underscores');
+    }
+    const existing = this.db
+      .prepare('SELECT 1 FROM users WHERE username = ?')
+      .get(username);
+    if (existing) {
+      throw new Error(`Username "${username}" is already taken`);
+    }
+
+    const id = `usr_${randomBytes(6).toString('hex')}`;
+    const token = randomBytes(24).toString('hex');
+    const linkCode = randomBytes(6).toString('hex');
+    const name = nameInput?.trim() || username;
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(`
+        INSERT INTO users (id, username, name, token, is_admin, telegram_link_code, created_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?)
+      `)
+      .run(id, username, name, token, linkCode, now);
+
+    return this.getUserById(id)!;
+  }
+
+  deleteUser(userId: string): boolean {
+    if (userId === ADMIN_USER_ID) return false;
+    const res = this.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    return Number(res.changes) > 0;
+  }
+
+  getUserById(userId: string): UserRecord | null {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapUserRow(row) : null;
+  }
+
+  getUserByToken(token: string): UserRecord | null {
+    if (!token) return null;
+    const users = this.listAllUsers();
+    for (const user of users) {
+      if (safeTokenMatch(user.token, token)) {
+        return user;
+      }
+    }
+    return null;
+  }
+
+  listAllUsers(): UserRecord[] {
+    const rows = this.db.prepare('SELECT * FROM users ORDER BY is_admin DESC, created_at ASC').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map(mapUserRow);
+  }
+
+  listUserSummaries(): UserSummary[] {
+    const rows = this.db
+      .prepare(`
+        SELECT
+          u.*,
+          (SELECT COUNT(*) FROM books b WHERE b.user_id = u.id) AS total_books,
+          (SELECT COUNT(*) FROM highlights h WHERE h.user_id = u.id) AS total_highlights
+        FROM users u
+        WHERE u.is_admin = 0
+        ORDER BY u.created_at ASC
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    return rows.map((row) => {
+      const u = mapUserRow(row);
+      return {
+        id: u.id,
+        username: u.username,
+        name: u.name,
+        token: u.token,
+        isAdmin: u.isAdmin,
+        totalBooks: Number(row.total_books),
+        totalHighlights: Number(row.total_highlights),
+        digestCount: u.digestCount,
+        digestFrequency: u.digestFrequency,
+        emailEnabled: u.emailEnabled,
+        emailTo: u.emailTo,
+        telegramEnabled: u.telegramEnabled,
+        telegramConnected: Boolean(u.telegramChatId),
+        lastSyncAt: u.lastSyncAt,
+        createdAt: u.createdAt,
+      };
+    });
+  }
+
+  updateUserSettings(userId: string, patch: UserSettingsPatch): UserRecord | null {
+    const current = this.getUserById(userId);
+    if (!current) return null;
+
+    const digestCount =
+      patch.digestCount !== undefined
+        ? Math.min(50, Math.max(1, Math.round(patch.digestCount)))
+        : current.digestCount;
+    const digestFrequency = patch.digestFrequency ?? current.digestFrequency;
+    const emailEnabled = patch.emailEnabled !== undefined ? patch.emailEnabled : current.emailEnabled;
+    const emailTo =
+      patch.emailTo !== undefined ? (patch.emailTo?.trim() || null) : current.emailTo;
+    const telegramEnabled =
+      patch.telegramEnabled !== undefined ? patch.telegramEnabled : current.telegramEnabled;
+    const telegramChatId =
+      patch.telegramChatId !== undefined
+        ? (patch.telegramChatId?.trim() || null)
+        : current.telegramChatId;
+
+    this.db
+      .prepare(`
+        UPDATE users
+        SET digest_count = ?, digest_frequency = ?,
+            email_enabled = ?, email_to = ?,
+            telegram_enabled = ?, telegram_chat_id = ?
+        WHERE id = ?
+      `)
+      .run(
+        digestCount,
+        digestFrequency,
+        emailEnabled ? 1 : 0,
+        emailTo,
+        telegramEnabled ? 1 : 0,
+        telegramChatId,
+        userId,
+      );
+
+    return this.getUserById(userId);
+  }
+
+  getOrCreateTelegramLinkCode(userId: string): string {
+    const user = this.getUserById(userId);
+    if (!user) throw new Error('User not found');
+    if (user.telegramLinkCode) return user.telegramLinkCode;
+
+    const code = randomBytes(6).toString('hex');
+    this.db.prepare('UPDATE users SET telegram_link_code = ? WHERE id = ?').run(code, userId);
+    return code;
+  }
+
+  linkTelegramByCode(code: string, chatId: string): UserRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE telegram_link_code = ?')
+      .get(code.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const userId = String(row.id);
+    this.db
+      .prepare(`
+        UPDATE users
+        SET telegram_chat_id = ?, telegram_enabled = 1, telegram_link_code = NULL
+        WHERE id = ?
+      `)
+      .run(chatId.trim(), userId);
+
+    return this.getUserById(userId);
+  }
+
+  setLastDigestAt(userId: string, sentAt: string = new Date().toISOString()): void {
+    this.db.prepare('UPDATE users SET last_digest_at = ? WHERE id = ?').run(sentAt, userId);
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row?.value ?? null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare(`
+        INSERT INTO sync_meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `)
+      .run(key, value);
+  }
+
+  syncBooks(userId: string, books: SyncBookInput[]): SyncResult {
     const now = new Date().toISOString();
     const upsertBook = this.db.prepare(`
-      INSERT INTO books (asin, title, author, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(asin) DO UPDATE SET
+      INSERT INTO books (user_id, asin, title, author, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, asin) DO UPDATE SET
         title = excluded.title,
         author = excluded.author,
         updated_at = excluded.updated_at
     `);
 
     const insertHighlight = this.db.prepare(`
-      INSERT INTO highlights (id, book_asin, text, note, location, color, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO highlights (id, user_id, book_asin, text, note, location, color, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         note = COALESCE(excluded.note, highlights.note),
         color = COALESCE(excluded.color, highlights.color)
     `);
 
     const existsStmt = this.db.prepare('SELECT 1 FROM highlights WHERE id = ?');
-    const upsertMeta = this.db.prepare(`
-      INSERT INTO sync_meta (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    `);
+    const updateUserSync = this.db.prepare('UPDATE users SET last_sync_at = ? WHERE id = ?');
 
     let highlightsAdded = 0;
 
@@ -135,15 +578,22 @@ export class HighlightStore {
       for (const book of books) {
         const asin = book.asin.trim();
         if (!asin) continue;
-        upsertBook.run(asin, book.title.trim() || 'Untitled', book.author.trim() || 'Unknown', now);
+        upsertBook.run(
+          userId,
+          asin,
+          book.title.trim() || 'Untitled',
+          book.author.trim() || 'Unknown',
+          now,
+        );
 
         for (const h of book.highlights) {
           const text = h.text.trim();
           if (!text) continue;
-          const id = highlightId(asin, text, h.location);
+          const id = highlightId(userId, asin, text, h.location);
           const alreadyExists = existsStmt.get(id) !== undefined;
           insertHighlight.run(
             id,
+            userId,
             asin,
             text,
             h.note?.trim() || null,
@@ -156,14 +606,14 @@ export class HighlightStore {
           }
         }
       }
-      upsertMeta.run('last_sync_at', now);
+      updateUserSync.run(now, userId);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
 
-    const stats = this.getStats();
+    const stats = this.getStats(userId);
     return {
       booksSynced: books.length,
       highlightsAdded,
@@ -173,9 +623,12 @@ export class HighlightStore {
     };
   }
 
-  listHighlights(opts: { q?: string; bookAsin?: string; limit?: number } = {}): HighlightWithBook[] {
-    const conditions: string[] = [];
-    const params: (string | number)[] = [];
+  listHighlights(
+    userId: string,
+    opts: { q?: string; bookAsin?: string; limit?: number } = {},
+  ): HighlightWithBook[] {
+    const conditions: string[] = ['h.user_id = ?'];
+    const params: (string | number)[] = [userId];
 
     if (opts.bookAsin) {
       conditions.push('h.book_asin = ?');
@@ -188,7 +641,6 @@ export class HighlightStore {
       params.push(pattern, pattern, pattern, pattern);
     }
 
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = Math.min(500, Math.max(1, opts.limit ?? 100));
     params.push(limit);
 
@@ -198,8 +650,8 @@ export class HighlightStore {
           h.id, h.book_asin, b.title AS book_title, b.author AS book_author,
           h.text, h.note, h.location, h.color, h.created_at, h.last_sent_at, h.send_count
         FROM highlights h
-        JOIN books b ON b.asin = h.book_asin
-        ${where}
+        JOIN books b ON b.user_id = h.user_id AND b.asin = h.book_asin
+        WHERE ${conditions.join(' AND ')}
         ORDER BY h.created_at DESC, b.title ASC
         LIMIT ?
       `)
@@ -208,16 +660,17 @@ export class HighlightStore {
     return rows.map(mapHighlightRow);
   }
 
-  listBooks(): BookSummary[] {
+  listBooks(userId: string): BookSummary[] {
     const rows = this.db
       .prepare(`
         SELECT b.asin, b.title, b.author, b.updated_at, COUNT(h.id) AS highlight_count
         FROM books b
-        LEFT JOIN highlights h ON h.book_asin = b.asin
+        LEFT JOIN highlights h ON h.user_id = b.user_id AND h.book_asin = b.asin
+        WHERE b.user_id = ?
         GROUP BY b.asin
         ORDER BY b.title ASC
       `)
-      .all() as Array<Record<string, unknown>>;
+      .all(userId) as Array<Record<string, unknown>>;
 
     return rows.map((row) => ({
       asin: String(row.asin),
@@ -228,18 +681,19 @@ export class HighlightStore {
     }));
   }
 
-  pickDigestHighlights(count: number): HighlightWithBook[] {
+  pickDigestHighlights(userId: string, count: number): HighlightWithBook[] {
     const rows = this.db
       .prepare(`
         SELECT
           h.id, h.book_asin, b.title AS book_title, b.author AS book_author,
           h.text, h.note, h.location, h.color, h.created_at, h.last_sent_at, h.send_count
         FROM highlights h
-        JOIN books b ON b.asin = h.book_asin
+        JOIN books b ON b.user_id = h.user_id AND b.asin = h.book_asin
+        WHERE h.user_id = ?
         ORDER BY h.send_count ASC, h.last_sent_at IS NOT NULL ASC, h.last_sent_at ASC, RANDOM()
         LIMIT ?
       `)
-      .all(Math.max(1, count)) as Array<Record<string, unknown>>;
+      .all(userId, Math.max(1, count)) as Array<Record<string, unknown>>;
 
     return rows.map(mapHighlightRow);
   }
@@ -263,42 +717,48 @@ export class HighlightStore {
     }
   }
 
-  getStats(): Stats {
-    const bookRow = this.db.prepare('SELECT COUNT(*) AS count FROM books').get() as { count: number };
-    const hlRow = this.db.prepare('SELECT COUNT(*) AS count FROM highlights').get() as { count: number };
-    const syncRow = this.db.prepare("SELECT value FROM sync_meta WHERE key = 'last_sync_at'").get() as
-      | { value: string }
-      | undefined;
+  getStats(userId: string): Stats {
+    const bookRow = this.db
+      .prepare('SELECT COUNT(*) AS count FROM books WHERE user_id = ?')
+      .get(userId) as { count: number };
+    const hlRow = this.db
+      .prepare('SELECT COUNT(*) AS count FROM highlights WHERE user_id = ?')
+      .get(userId) as { count: number };
+    const userRow = this.db
+      .prepare('SELECT last_sync_at FROM users WHERE id = ?')
+      .get(userId) as { last_sync_at: string | null } | undefined;
 
     return {
       totalBooks: Number(bookRow.count),
       totalHighlights: Number(hlRow.count),
-      lastSyncAt: syncRow?.value ?? null,
+      lastSyncAt: userRow?.last_sync_at ?? null,
     };
-  }
-
-  getDigestCount(fallback: number): number {
-    const row = this.db.prepare("SELECT value FROM sync_meta WHERE key = 'digest_count'").get() as
-      | { value: string }
-      | undefined;
-    const parsed = row ? Number(row.value) : NaN;
-    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 50 ? parsed : fallback;
-  }
-
-  setDigestCount(count: number): number {
-    const clamped = Math.min(50, Math.max(1, Math.round(count)));
-    this.db
-      .prepare(`
-        INSERT INTO sync_meta (key, value) VALUES ('digest_count', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-      `)
-      .run(String(clamped));
-    return clamped;
   }
 
   close(): void {
     this.db.close();
   }
+}
+
+function mapUserRow(row: Record<string, unknown>): UserRecord {
+  const rawFreq = String(row.digest_frequency ?? 'daily');
+  return {
+    id: String(row.id),
+    username: String(row.username ?? row.id),
+    name: String(row.name),
+    token: String(row.token),
+    isAdmin: Number(row.is_admin) === 1,
+    digestCount: Number(row.digest_count),
+    digestFrequency: isDigestFrequency(rawFreq) ? rawFreq : 'daily',
+    lastDigestAt: row.last_digest_at === null ? null : String(row.last_digest_at),
+    lastSyncAt: row.last_sync_at === null ? null : String(row.last_sync_at),
+    emailEnabled: Number(row.email_enabled) === 1,
+    emailTo: row.email_to === null ? null : String(row.email_to),
+    telegramEnabled: Number(row.telegram_enabled) === 1,
+    telegramChatId: row.telegram_chat_id === null ? null : String(row.telegram_chat_id),
+    telegramLinkCode: row.telegram_link_code === null ? null : String(row.telegram_link_code),
+    createdAt: String(row.created_at),
+  };
 }
 
 function mapHighlightRow(row: Record<string, unknown>): HighlightWithBook {

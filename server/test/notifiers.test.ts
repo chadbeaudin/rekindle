@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { HighlightWithBook } from '../src/db.js';
 import { EmailNotifier } from '../src/notifiers/email.js';
-import { SmsNotifier } from '../src/notifiers/sms.js';
 import { TelegramNotifier } from '../src/notifiers/telegram.js';
 
 const sample: HighlightWithBook[] = [
@@ -21,7 +20,7 @@ const sample: HighlightWithBook[] = [
 ];
 
 describe('notifiers', () => {
-  it('EmailNotifier sends formatted subject, text, and html', async () => {
+  it('EmailNotifier sends formatted subject, text, and html to recipient', async () => {
     const sendMail = vi.fn().mockResolvedValue({});
     const notifier = new EmailNotifier(
       {
@@ -31,8 +30,8 @@ describe('notifiers', () => {
         user: 'u',
         pass: 'p',
         from: 'rekindle@example.com',
-        to: 'me@example.com',
       },
+      'friend@example.com',
       { sendMail },
     );
 
@@ -40,13 +39,13 @@ describe('notifiers', () => {
     expect(sendMail).toHaveBeenCalledOnce();
     const arg = sendMail.mock.calls[0][0];
     expect(arg.from).toBe('rekindle@example.com');
-    expect(arg.to).toBe('me@example.com');
+    expect(arg.to).toBe('friend@example.com');
     expect(arg.html).toContain('Atomic Habits');
   });
 
   it('TelegramNotifier POSTs HTML payload to Telegram Bot API', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
-    const notifier = new TelegramNotifier({ botToken: '123:ABC', chatId: '999' }, fetchMock as typeof fetch);
+    const notifier = new TelegramNotifier('123:ABC', '999', fetchMock as typeof fetch);
 
     await notifier.send(sample);
     expect(fetchMock).toHaveBeenCalledOnce();
@@ -58,31 +57,10 @@ describe('notifiers', () => {
     expect(body.text).toContain('Atomic Habits');
   });
 
-  it('SmsNotifier POSTs form-encoded body with Basic auth to Twilio', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 201 }));
-    const notifier = new SmsNotifier(
-      { accountSid: 'AC123', authToken: 'secret', from: '+15550001111', to: '+15550002222' },
-      fetchMock as typeof fetch,
-    );
-
-    await notifier.send(sample);
-    expect(fetchMock).toHaveBeenCalledOnce();
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('https://api.twilio.com/2010-04-01/Accounts/AC123/Messages.json');
-    expect(init.headers.Authorization).toBe(`Basic ${Buffer.from('AC123:secret').toString('base64')}`);
-    expect(String(init.body)).toContain('From=%2B15550001111');
-    expect(String(init.body)).toContain('To=%2B15550002222');
-  });
-
-  it('throws on non-2xx responses from Telegram and Twilio', async () => {
+  it('throws on non-2xx responses from Telegram', async () => {
     const failFetch = vi.fn(async () => new Response('bad request', { status: 400 }));
-    const tg = new TelegramNotifier({ botToken: 't', chatId: 'c' }, failFetch as typeof fetch);
-    const sms = new SmsNotifier(
-      { accountSid: 'AC', authToken: 's', from: '+1', to: '+2' },
-      failFetch as typeof fetch,
-    );
+    const tg = new TelegramNotifier('t', 'c', failFetch as typeof fetch);
 
     await expect(tg.send(sample)).rejects.toThrow('Telegram API 400');
-    await expect(sms.send(sample)).rejects.toThrow('Twilio API 400');
   });
 });

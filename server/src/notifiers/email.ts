@@ -18,7 +18,11 @@ export class EmailNotifier implements Notifier {
   readonly name = 'email';
   private readonly sender: MailSender;
 
-  constructor(private readonly config: EmailConfig, sender?: MailSender) {
+  constructor(
+    private readonly config: EmailConfig,
+    private readonly recipient: string,
+    sender?: MailSender,
+  ) {
     this.sender =
       sender ??
       nodemailer.createTransport({
@@ -33,7 +37,7 @@ export class EmailNotifier implements Notifier {
     const date = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     await this.sender.sendMail({
       from: this.config.from,
-      to: this.config.to,
+      to: this.recipient,
       subject: `Rekindle Daily Highlights — ${date}`,
       text: formatPlainText(highlights),
       html: formatHtmlEmail(highlights),
