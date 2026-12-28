@@ -93,7 +93,7 @@ describe('syncKindleToRekindle', () => {
       if (url.includes('asin=B002')) {
         return new Response('<div id="kp-notebook-annotations"></div>', { status: 200 });
       }
-      if (url === 'http://nastromo:3456/api/sync') {
+      if (url === 'https://rekindle.example.com/api/sync') {
         return new Response(
           JSON.stringify({
             booksSynced: 1,
@@ -109,14 +109,14 @@ describe('syncKindleToRekindle', () => {
     });
 
     const status = await syncKindleToRekindle(
-      { serverUrl: 'http://nastromo:3456/', apiToken: 'tok', intervalHours: 6 },
+      { serverUrl: 'https://rekindle.example.com/', apiToken: 'tok', intervalHours: 6 },
       { fetchImpl: fetchMock as typeof fetch, delayMs: 0 },
     );
 
     expect(status.state).toBe('ok');
     expect(status.highlightsAdded).toBe(2);
 
-    const syncCall = fetchMock.mock.calls.find(([u]) => String(u) === 'http://nastromo:3456/api/sync');
+    const syncCall = fetchMock.mock.calls.find(([u]) => String(u) === 'https://rekindle.example.com/api/sync');
     expect(syncCall).toBeDefined();
     const sentBody = JSON.parse(String((syncCall?.[1] as RequestInit).body));
     expect(sentBody.books).toHaveLength(1);
@@ -128,9 +128,20 @@ describe('syncKindleToRekindle', () => {
       new Response('<form name="signIn"></form>', { status: 200 }),
     );
     const status = await syncKindleToRekindle(
-      { serverUrl: 'http://nastromo:3456', apiToken: '', intervalHours: 6 },
+      { serverUrl: 'https://rekindle.example.com', apiToken: '', intervalHours: 6 },
       { fetchImpl: fetchMock as typeof fetch, delayMs: 0 },
     );
     expect(status.state).toBe('logged_out');
+  });
+
+  it('refuses to send credentials over plaintext http to a remote host', async () => {
+    const fetchMock = vi.fn();
+    const status = await syncKindleToRekindle(
+      { serverUrl: 'http://rekindle.example.com', apiToken: 'secret', intervalHours: 6 },
+      { fetchImpl: fetchMock as typeof fetch, delayMs: 0 },
+    );
+    expect(status.state).toBe('error');
+    expect(status.message).toContain('https://');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

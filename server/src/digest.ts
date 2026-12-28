@@ -124,15 +124,13 @@ export async function runDigest(
   }
 
   const settled = await Promise.allSettled(notifiers.map((n) => n.send(highlights)));
-  const results: DeliveryResult[] = settled.map((outcome, i) =>
-    outcome.status === 'fulfilled'
-      ? { channel: notifiers[i].name, ok: true }
-      : {
-          channel: notifiers[i].name,
-          ok: false,
-          error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
-        },
-  );
+  const results: DeliveryResult[] = settled.map((outcome, i) => {
+    if (outcome.status === 'fulfilled') {
+      return { channel: notifiers[i].name, ok: true };
+    }
+    console.error(`[rekindle] ${notifiers[i].name} delivery failed:`, outcome.reason);
+    return { channel: notifiers[i].name, ok: false, error: 'Delivery failed' };
+  });
 
   const anySucceeded = results.some((r) => r.ok);
   if (anySucceeded) {

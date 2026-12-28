@@ -141,6 +141,7 @@ export const DEFAULT_STORAGE_LIMITS: StorageLimits = {
 
 export const ADMIN_USER_ID = 'admin';
 const EMAIL_CODE_TTL_MS = 30 * 60 * 1000;
+const TELEGRAM_CODE_TTL_MS = 30 * 60 * 1000;
 const EMAIL_CODE_MAX_ATTEMPTS = 5;
 export const USERNAME_RE = /^[a-z0-9_-]{2,32}$/;
 
@@ -217,6 +218,7 @@ export class HighlightStore {
         telegram_enabled INTEGER NOT NULL DEFAULT 0,
         telegram_chat_id TEXT,
         telegram_link_code TEXT UNIQUE,
+        telegram_link_code_expires_at TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -233,6 +235,9 @@ export class HighlightStore {
     }
 
     if (!this.hasColumn('users', 'email_verified')) this.addEmailVerificationColumns();
+    if (!this.hasColumn('users', 'telegram_link_code_expires_at')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN telegram_link_code_expires_at TEXT');
+    }
     if (this.hasColumn('users', 'token')) this.hashStoredTokens();
 
     const needsV1Migration = this.tableExists('books') && !this.hasColumn('books', 'user_id');
@@ -443,16 +448,15 @@ export class HighlightStore {
 
     const id = `usr_${randomBytes(6).toString('hex')}`;
     const token = generateToken();
-    const linkCode = randomBytes(6).toString('hex');
     const name = nameInput?.trim() || username;
     const now = new Date().toISOString();
 
     this.db
       .prepare(`
-        INSERT INTO users (id, username, name, token_hash, is_admin, telegram_link_code, created_at)
-        VALUES (?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO users (id, username, name, token_hash, is_admin, created_at)
+        VALUES (?, ?, ?, ?, 0, ?)
       `)
-      .run(id, username, name, hashToken(token), linkCode, now);
+      .run(id, username, name, hashToken(token), now);
 
     return { ...this.getUserById(id)!, token };
   }
@@ -596,27 +600,39 @@ export class HighlightStore {
     return Number(verified.changes) > 0;
   }
 
-  getOrCreateTelegramLinkCode(userId: string): string {
-    const user = this.getUserById(userId);
-    if (!user) throw new Error('User not found');
-    if (user.telegramLinkCode) return user.telegramLinkCode;
+  getOrCreateTelegramLinkCode(userId: string, now: Date = new Date()): string {
+    const row = this.db
+      .prepare('SELECT telegram_link_code, telegram_link_code_expires_at FROM users WHERE id = ?')
+      .get(userId) as
+      | { telegram_link_code: string | null; telegram_link_code_expires_at: string | null }
+      | undefined;
+    if (!row) throw new Error('User not found');
+
+    const nowIso = now.toISOString();
+    if (row.telegram_link_code && row.telegram_link_code_expires_at && row.telegram_link_code_expires_at > nowIso) {
+      return row.telegram_link_code;
+    }
 
     const code = randomBytes(6).toString('hex');
-    this.db.prepare('UPDATE users SET telegram_link_code = ? WHERE id = ?').run(code, userId);
+    const expiresAt = new Date(now.getTime() + TELEGRAM_CODE_TTL_MS).toISOString();
+    this.db
+      .prepare('UPDATE users SET telegram_link_code = ?, telegram_link_code_expires_at = ? WHERE id = ?')
+      .run(code, expiresAt, userId);
     return code;
   }
 
-  linkTelegramByCode(code: string, chatId: string): UserRecord | null {
+  linkTelegramByCode(code: string, chatId: string, now: Date = new Date()): UserRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM users WHERE telegram_link_code = ?')
-      .get(code.trim()) as Record<string, unknown> | undefined;
+      .prepare('SELECT id FROM users WHERE telegram_link_code = ? AND telegram_link_code_expires_at > ?')
+      .get(code.trim(), now.toISOString()) as { id: string } | undefined;
     if (!row) return null;
 
     const userId = String(row.id);
     this.db
       .prepare(`
         UPDATE users
-        SET telegram_chat_id = ?, telegram_enabled = 1, telegram_link_code = NULL
+        SET telegram_chat_id = ?, telegram_enabled = 1,
+            telegram_link_code = NULL, telegram_link_code_expires_at = NULL
         WHERE id = ?
       `)
       .run(chatId.trim(), userId);
@@ -645,6 +661,25 @@ export class HighlightStore {
   }
 
   syncBooks(userId: string, books: SyncBookInput[]): SyncResult {
+    // Reject obviously oversized payloads before opening a transaction.
+    if (books.length > this.limits.maxBooks) {
+      throw new StorageLimitError();
+    }
+    let incomingHighlights = 0;
+    let incomingCharacters = 0;
+    for (const book of books) {
+      incomingHighlights += book.highlights.length;
+      if (incomingHighlights > this.limits.maxHighlights) {
+        throw new StorageLimitError();
+      }
+      for (const h of book.highlights) {
+        incomingCharacters += h.text.length + (h.note?.length ?? 0);
+        if (incomingCharacters > this.limits.maxCharacters) {
+          throw new StorageLimitError();
+        }
+      }
+    }
+
     const now = new Date().toISOString();
     const upsertBook = this.db.prepare(`
       INSERT INTO books (user_id, asin, title, author, updated_at)

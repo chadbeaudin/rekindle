@@ -2,6 +2,8 @@ import type { HighlightWithBook } from '../db.js';
 import { formatTelegramMessages } from '../digest.js';
 import type { Notifier } from './types.js';
 
+const TELEGRAM_TIMEOUT_MS = 10_000;
+
 export class TelegramNotifier implements Notifier {
   readonly name = 'telegram';
 
@@ -19,6 +21,7 @@ export class TelegramNotifier implements Notifier {
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
         body: JSON.stringify({
           chat_id: this.chatId,
           text,

@@ -77,18 +77,19 @@ describe('runDigest', () => {
     store.close();
   });
 
-  it('marks highlights as sent when at least one notifier succeeds', async () => {
+  it('marks highlights as sent when at least one notifier succeeds and sanitizes errors', async () => {
+    vi.spyOn(console, 'error').mockImplementationOnce(() => {});
     const okNotifier: Notifier = { name: 'telegram', send: vi.fn().mockResolvedValue(undefined) };
     const failNotifier: Notifier = {
       name: 'email',
-      send: vi.fn().mockRejectedValue(new Error('SMTP down')),
+      send: vi.fn().mockRejectedValue(new Error('SMTP internal-host.lan down')),
     };
 
     const result = await runDigest(store, ADMIN_USER_ID, [okNotifier, failNotifier], 1);
     expect(result.highlightsSent).toBe(1);
     expect(result.results).toEqual([
       { channel: 'telegram', ok: true },
-      { channel: 'email', ok: false, error: 'SMTP down' },
+      { channel: 'email', ok: false, error: 'Delivery failed' },
     ]);
 
     const sentCount = store.listHighlights(ADMIN_USER_ID).filter((h) => h.sendCount === 1).length;
@@ -96,6 +97,7 @@ describe('runDigest', () => {
   });
 
   it('does not mark highlights as sent if every notifier fails', async () => {
+    vi.spyOn(console, 'error').mockImplementationOnce(() => {});
     const failNotifier: Notifier = {
       name: 'email',
       send: vi.fn().mockRejectedValue(new Error('SMTP error')),

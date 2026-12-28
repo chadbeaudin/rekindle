@@ -15,8 +15,21 @@ import { RateLimiter } from './rate-limit.js';
 import type { TelegramLinker } from './telegram-linker.js';
 import { renderUiHtml, UI_SCRIPT_CSP_HASH } from './ui.js';
 
-const MAX_BODY_BYTES = 25 * 1024 * 1024;
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_SYNC_BODY_BYTES = 25 * 1024 * 1024;
 const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Payload too large');
+  }
+}
+
+class InvalidJsonError extends Error {
+  constructor() {
+    super('Invalid JSON body');
+  }
+}
 
 const UI_SECURITY_HEADERS: Record<string, string> = {
   'Content-Type': 'text/html; charset=utf-8',
@@ -76,19 +89,24 @@ function authenticateUser(req: IncomingMessage, store: HighlightStore): UserReco
   return store.getUserByToken(token);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
-    if (size > MAX_BODY_BYTES) {
-      throw new Error('Payload too large');
+    if (size > maxBytes) {
+      throw new PayloadTooLargeError();
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new InvalidJsonError();
+  }
 }
 
 function clippedOrNull(value: unknown, maxLength: number): string | null {
@@ -235,7 +253,7 @@ export function createAppServer({
             sendJson(res, 429, { error: 'Too many syncs. Try again in an hour.' });
             return;
           }
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, MAX_SYNC_BODY_BYTES);
           const books = validateSyncPayload(body);
           if (!books) {
             sendJson(res, 400, { error: 'Invalid payload: expected { books: [...] }' });
@@ -454,9 +472,16 @@ export function createAppServer({
           }
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Internal error';
-        const tooLarge = err instanceof StorageLimitError || message === 'Payload too large';
-        sendJson(res, tooLarge ? 413 : 500, { error: message });
+        if (err instanceof InvalidJsonError) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
+        if (err instanceof PayloadTooLargeError || err instanceof StorageLimitError) {
+          sendJson(res, 413, { error: err.message });
+          return;
+        }
+        console.error(`[rekindle] ${method} ${url.pathname} failed:`, err);
+        sendJson(res, 500, { error: 'Internal error' });
         return;
       }
     }

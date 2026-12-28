@@ -1,5 +1,6 @@
 import { DEFAULT_SERVER_URL } from './defaults';
 import type { SyncStatus } from './sync';
+import { validateServerUrl } from './url';
 
 interface MeResponse {
   user: {
@@ -93,12 +94,15 @@ async function saveLocalSettings(extra: Record<string, unknown> = {}): Promise<v
 }
 
 async function serverApi<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const base = serverUrlInput.value.trim().replace(/\/+$/, '');
+  const validated = validateServerUrl(serverUrlInput.value);
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
   const token = apiTokenInput.value.trim();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(`${base}${path}`, { ...init, headers });
+  const res = await fetch(`${validated.url}${path}`, { ...init, headers });
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error || `Server returned ${res.status}`);
@@ -348,8 +352,9 @@ el<HTMLButtonElement>('editDeliveryBtn').addEventListener('click', () => {
 });
 
 el<HTMLButtonElement>('openWebBtn').addEventListener('click', () => {
-  const base = serverUrlInput.value.trim();
-  if (base) chrome.tabs.create({ url: base });
+  const validated = validateServerUrl(serverUrlInput.value);
+  if (validated.ok) chrome.tabs.create({ url: validated.url });
+  else setStatus(validated.error, 'error');
 });
 
 openWizardBtn.addEventListener('click', () => {
