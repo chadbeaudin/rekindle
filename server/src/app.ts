@@ -152,6 +152,8 @@ export function createAppServer({
   const digestLimiter = new RateLimiter(digestRateLimitPerHour, 60 * 60 * 1000);
   const authFailLimiter = new RateLimiter(authFailLimitPer15Min, 15 * 60 * 1000);
   const emailCodeLimiter = new RateLimiter(5, 60 * 60 * 1000);
+  const syncLimiter = new RateLimiter(30, 60 * 60 * 1000);
+  const telegramVerifyLimiter = new RateLimiter(20, 15 * 60 * 1000);
 
   async function deliverEmailCode(user: UserRecord, recipient: string): Promise<boolean> {
     try {
@@ -229,6 +231,10 @@ export function createAppServer({
         }
 
         if (method === 'POST' && url.pathname === '/api/sync') {
+          if (!syncLimiter.allow(user.id)) {
+            sendJson(res, 429, { error: 'Too many syncs. Try again in an hour.' });
+            return;
+          }
           const body = await readJsonBody(req);
           const books = validateSyncPayload(body);
           if (!books) {
@@ -362,6 +368,10 @@ export function createAppServer({
         if (method === 'POST' && url.pathname === '/api/telegram/verify') {
           if (!telegramLinker) {
             sendJson(res, 400, { error: 'Telegram is not configured on this server' });
+            return;
+          }
+          if (!telegramVerifyLimiter.allow(user.id)) {
+            sendJson(res, 429, { error: 'Too many attempts. Try again in 15 minutes.' });
             return;
           }
           const connected = await telegramLinker.checkAndLinkUser(user.id);
