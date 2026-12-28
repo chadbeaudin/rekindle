@@ -53,6 +53,20 @@ jobs:
         with:
           fetch-depth: 0 # semantic-version reads the commit history
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: rekindle:smoke
+          cache-from: type=gha
+
+      - name: Smoke test image
+        run: ./scripts/smoke-test-image.sh rekindle:smoke
+
       - name: Calculate Semantic Version
         id: version
         uses: paulhatch/semantic-version@5ae1354e589c5a67345fb2c6e65b025ff676d7c7 # v6.0.7
@@ -80,9 +94,6 @@ jobs:
           else
             git push origin "$NEW_TAG"
           fi
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to DockerHub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
