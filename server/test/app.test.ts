@@ -213,7 +213,7 @@ describe('HTTP API integration', () => {
 
   it('serves a CSP that allows exactly the inline script on the page', async () => {
     const ui = await fetch(`${baseUrl}/`);
-    const scripts = [...(await ui.text()).matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    const scripts = [...(await ui.text()).matchAll(/<script>([\s\S]*?)<\/script>/gi)];
     expect(scripts).toHaveLength(1);
     const hash = createHash('sha256').update(scripts[0][1]).digest('base64');
     const scriptSrc = ui.headers.get('content-security-policy')?.match(/script-src ([^;]+)/)?.[1];
