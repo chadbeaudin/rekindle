@@ -6,6 +6,7 @@ import { createAppServer } from '../src/app.js';
 import type { AppConfig } from '../src/config.js';
 import { HighlightStore, StorageLimitError } from '../src/db.js';
 import type { Notifier } from '../src/notifiers/types.js';
+import { TelegramLinker } from '../src/telegram-linker.js';
 
 describe('HTTP API integration', () => {
   let store: HighlightStore;
@@ -30,7 +31,12 @@ describe('HTTP API integration', () => {
       email: { host: 'smtp.test', port: 587, secure: false, user: '', pass: '', from: 'a@b.com' },
     };
 
-    const server = createAppServer({ config, store, notifierFactory: () => [notifier], emailCodeSender });
+    const telegramLinker = new TelegramLinker(
+      'bot-token',
+      store,
+      async () => new Response(JSON.stringify({ ok: true, result: [] })),
+    );
+    const server = createAppServer({ config, store, telegramLinker, notifierFactory: () => [notifier], emailCodeSender });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -279,5 +285,17 @@ describe('HTTP API integration', () => {
       throw new StorageLimitError();
     });
     expect((await post('/api/sync', 'admin-secret', { books: [] })).status).toBe(413);
+  });
+
+  it.each([
+    { path: '/api/sync', limit: 30 },
+    { path: '/api/telegram/verify', limit: 20 },
+  ])('rate-limits $path per user', async ({ path, limit }) => {
+    const alex = store.createUser('alex');
+    for (let i = 0; i < limit; i += 1) {
+      expect((await post(path, alex.token, { books: [] })).status).toBe(200);
+    }
+    expect((await post(path, alex.token, { books: [] })).status).toBe(429);
+    expect((await post(path, 'admin-secret', { books: [] })).status).toBe(200);
   });
 });

@@ -115,6 +115,7 @@ If you host Rekindle on a home server or NAS, put it behind a reverse proxy or C
 - All `/api/*` endpoints require an Access Password. Only SHA-256 hashes are stored, so each password is shown once; admins can reset a lost one from the **Users** panel.
 - Email addresses must be confirmed with a code before digests are delivered to them.
 - The container drops root privileges before starting the server.
+- Every build is blocked on high-severity vulnerabilities in npm packages and on fixable ones in the Docker image; both are rescanned weekly.
 - `.env`, `data/`, and `extension/dist/` are gitignored so credentials are never committed.
 
 ## Development

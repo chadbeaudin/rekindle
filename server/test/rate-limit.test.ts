@@ -10,4 +10,12 @@ describe('RateLimiter', () => {
     expect(limiter.allow('u2', 200)).toBe(true);
     expect(limiter.allow('u1', 1001)).toBe(true);
   });
+
+  it('forgets expired keys instead of growing without bound', () => {
+    const limiter = new RateLimiter(1, 1000);
+    for (let i = 0; i < 10_000; i += 1) limiter.allow(`ip${i}`, 0);
+    limiter.allow('recent', 5000);
+    expect(limiter.trackedKeys).toBe(1);
+    expect(limiter.allow('recent', 5001)).toBe(false);
+  });
 });

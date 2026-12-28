@@ -1,0 +1,36 @@
+name: Weekly security scan
+
+# Catches vulnerabilities announced after the last commit. GitHub emails the repo owner on failure.
+on:
+  schedule:
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+  published-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scan published image
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: docker.io/bigtimber/rekindle:latest
+          only-fixed: true
+          severity-cutoff: high
+          output-format: table
