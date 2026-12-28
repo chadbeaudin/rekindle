@@ -18,4 +18,14 @@ describe('RateLimiter', () => {
     expect(limiter.trackedKeys).toBe(1);
     expect(limiter.allow('recent', 5001)).toBe(false);
   });
+
+  it('caps tracked keys under a burst of live keys by evicting the oldest', () => {
+    const limiter = new RateLimiter(1, 60_000, 3);
+    expect(limiter.allow('k1', 100)).toBe(true);
+    expect(limiter.allow('k2', 200)).toBe(true);
+    expect(limiter.allow('k3', 300)).toBe(true);
+    expect(limiter.allow('k4', 400)).toBe(true);
+    expect(limiter.trackedKeys).toBe(3);
+    expect(limiter.allow('k4', 401)).toBe(false);
+  });
 });

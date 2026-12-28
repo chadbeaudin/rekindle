@@ -243,4 +243,18 @@ describe('HighlightStore', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('expires Telegram link codes after 30 minutes and regenerates expired codes', () => {
+    const alex = store.createUser('Alex');
+    const t0 = new Date('2026-01-01T08:00:00Z');
+    const code1 = store.getOrCreateTelegramLinkCode(alex.id, t0);
+    expect(store.getOrCreateTelegramLinkCode(alex.id, new Date('2026-01-01T08:15:00Z'))).toBe(code1);
+
+    const afterExpiry = new Date('2026-01-01T08:31:00Z');
+    expect(store.linkTelegramByCode(code1, '12345', afterExpiry)).toBeNull();
+
+    const code2 = store.getOrCreateTelegramLinkCode(alex.id, afterExpiry);
+    expect(code2).not.toBe(code1);
+    expect(store.linkTelegramByCode(code2, '12345', afterExpiry)?.telegramChatId).toBe('12345');
+  });
 });

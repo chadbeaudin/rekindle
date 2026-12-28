@@ -4,9 +4,11 @@ interface TelegramUpdate {
   update_id: number;
   message?: {
     text?: string;
-    chat?: { id: number | string };
+    chat?: { id: number | string; type?: string };
   };
 }
+
+const TELEGRAM_TIMEOUT_MS = 10_000;
 
 export class TelegramLinker {
   private cachedUsername: string | null = null;
@@ -20,7 +22,9 @@ export class TelegramLinker {
   async getBotUsername(): Promise<string | null> {
     if (this.cachedUsername) return this.cachedUsername;
     try {
-      const res = await this.fetchImpl(`https://api.telegram.org/bot${this.botToken}/getMe`);
+      const res = await this.fetchImpl(`https://api.telegram.org/bot${this.botToken}/getMe`, {
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as { ok?: boolean; result?: { username?: string } };
       if (data.ok && data.result?.username) {
@@ -53,7 +57,9 @@ export class TelegramLinker {
     const url = new URL(`https://api.telegram.org/bot${this.botToken}/getUpdates`);
     if (lastOffset > 0) url.searchParams.set('offset', String(lastOffset));
 
-    const res = await this.fetchImpl(url.toString());
+    const res = await this.fetchImpl(url.toString(), {
+      signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+    });
     if (!res.ok) {
       throw new Error(`Telegram getUpdates ${res.status}`);
     }
@@ -66,15 +72,15 @@ export class TelegramLinker {
     for (const update of updates) {
       if (update.update_id > maxUpdateId) maxUpdateId = update.update_id;
       const text = update.message?.text?.trim() ?? '';
-      const chatId = update.message?.chat?.id;
-      if (!chatId || !text.startsWith('/start')) continue;
+      const chat = update.message?.chat;
+      if (!chat?.id || chat.type !== 'private' || !text.startsWith('/start')) continue;
 
       const code = text.split(/\s+/)[1]?.trim();
       if (!code) continue;
 
-      const linked = this.store.linkTelegramByCode(code, String(chatId));
+      const linked = this.store.linkTelegramByCode(code, String(chat.id));
       if (linked) {
-        await this.sendWelcome(String(chatId), linked.name);
+        await this.sendWelcome(String(chat.id), linked.name);
         if (linked.id === userId) {
           linkedTarget = linked;
         }
@@ -93,6 +99,7 @@ export class TelegramLinker {
       await this.fetchImpl(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
         body: JSON.stringify({
           chat_id: chatId,
           text: `Connected to Rekindle for ${name}. Your Kindle highlights will be delivered here.`,

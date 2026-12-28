@@ -298,4 +298,32 @@ describe('HTTP API integration', () => {
     expect((await post(path, alex.token, { books: [] })).status).toBe(429);
     expect((await post(path, 'admin-secret', { books: [] })).status).toBe(200);
   });
+
+  it('answers 400 on invalid JSON, 413 on oversized non-sync bodies, and hides internal 500 messages', async () => {
+    const invalidJson = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-secret', 'Content-Type': 'application/json' },
+      body: '{not-json',
+    });
+    expect(invalidJson.status).toBe(400);
+    expect(await invalidJson.json()).toEqual({ error: 'Invalid JSON body' });
+
+    const oversized = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pad: 'a'.repeat(70_000) }),
+    });
+    expect(oversized.status).toBe(413);
+    expect(await oversized.json()).toEqual({ error: 'Payload too large' });
+
+    vi.spyOn(console, 'error').mockImplementationOnce(() => {});
+    vi.spyOn(store, 'listBooks').mockImplementationOnce(() => {
+      throw new Error('SQLITE_CORRUPT: /data/rekindle.db');
+    });
+    const boom = await fetch(`${baseUrl}/api/books`, {
+      headers: { Authorization: 'Bearer admin-secret' },
+    });
+    expect(boom.status).toBe(500);
+    expect(await boom.json()).toEqual({ error: 'Internal error' });
+  });
 });

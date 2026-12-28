@@ -4,6 +4,7 @@ import {
   parseBookList,
   type ParsedHighlight,
 } from './parser';
+import { validateServerUrl } from './url';
 
 export interface ExtensionSettings {
   serverUrl: string;
@@ -76,11 +77,11 @@ export async function syncKindleToRekindle(
 ): Promise<SyncStatus> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const delayMs = options.delayMs ?? 150;
-  const baseUrl = settings.serverUrl.replace(/\/+$/, '');
-
-  if (!baseUrl) {
-    return { state: 'error', message: 'Enter your Rekindle Web Address first.' };
+  const validated = validateServerUrl(settings.serverUrl);
+  if (!validated.ok) {
+    return { state: 'error', message: validated.error };
   }
+  const baseUrl = validated.url;
 
   const library = await fetchNotebookHtml(NOTEBOOK_URL, fetchImpl);
   if (isLoggedOutHtml(library.html, library.finalUrl)) {
