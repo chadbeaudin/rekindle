@@ -99,7 +99,7 @@ export function formatTelegramMessages(highlights: HighlightWithBook[]): string[
 
 export function buildNotifiersForUser(config: AppConfig, user: UserRecord): Notifier[] {
   const list: Notifier[] = [];
-  if (config.email && user.emailEnabled && user.emailTo) {
+  if (config.email && user.emailEnabled && user.emailVerified && user.emailTo) {
     list.push(new EmailNotifier(config.email, user.emailTo));
   }
   if (config.telegram && user.telegramEnabled && user.telegramChatId) {

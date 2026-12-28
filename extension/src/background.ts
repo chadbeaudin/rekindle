@@ -1,11 +1,11 @@
-import { DEFAULT_API_TOKEN, DEFAULT_SERVER_URL } from './defaults';
+import { DEFAULT_SERVER_URL } from './defaults';
 import { syncKindleToRekindle, type ExtensionSettings, type SyncStatus } from './sync';
 
 const ALARM_NAME = 'rekindle-periodic-sync';
 
 const DEFAULT_SETTINGS: ExtensionSettings = {
   serverUrl: DEFAULT_SERVER_URL,
-  apiToken: DEFAULT_API_TOKEN,
+  apiToken: '',
   intervalHours: 6,
 };
 
