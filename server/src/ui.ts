@@ -190,20 +190,33 @@ export function renderUiHtml(requiresAuth: boolean): string {
         const channels = [u.telegramEnabled && u.telegramConnected ? 'Telegram' : null, u.emailEnabled && u.emailTo ? 'Email' : null].filter(Boolean).join(', ') || 'None';
         return '<div class="user-row">' +
           '<div><strong>@' + esc(u.username) + '</strong>' +
-            '<div style="color:var(--muted);">' + u.totalHighlights + ' highlights · ' + esc(channels) + ' · <code>' + esc(u.token) + '</code></div></div>' +
+            '<div style="color:var(--muted);">' + u.totalHighlights + ' highlights · ' + esc(channels) + ' · <code style="user-select:all;">' + esc(u.token) + '</code></div></div>' +
           '<div style="display:flex;gap:6px;">' +
-            '<button onclick="navigator.clipboard.writeText(' + JSON.stringify(u.token) + ');setStatus(\\'Copied password for @' + esc(u.username) + '\\')">Copy Password</button>' +
-            '<button class="danger" onclick="deleteUser(' + JSON.stringify(u.id) + ', ' + JSON.stringify(u.username) + ')">Remove</button>' +
+            '<button data-copy-token="' + esc(u.token) + '" data-username="' + esc(u.username) + '">Copy Password</button>' +
+            '<button class="danger" data-delete-id="' + esc(u.id) + '" data-username="' + esc(u.username) + '">Remove</button>' +
           '</div></div>';
       }).join('');
     }
 
-    window.deleteUser = async (id, name) => {
-      if (!confirm('Remove ' + name + ' and all their synced highlights?')) return;
-      await api('/api/admin/users/' + encodeURIComponent(id), { method: 'DELETE' });
-      setStatus('Removed ' + name + '.');
-      await loadUsers();
-    };
+    document.getElementById('usersList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.copyToken) {
+        try {
+          await navigator.clipboard.writeText(btn.dataset.copyToken);
+          setStatus('Copied password for @' + btn.dataset.username + '.');
+        } catch {
+          setStatus('Clipboard blocked — click the code next to @' + btn.dataset.username + ' and press Cmd+C.');
+        }
+        return;
+      }
+      if (btn.dataset.deleteId) {
+        if (!confirm('Remove @' + btn.dataset.username + ' and all their synced highlights?')) return;
+        await api('/api/admin/users/' + encodeURIComponent(btn.dataset.deleteId), { method: 'DELETE' });
+        setStatus('Removed @' + btn.dataset.username + '.');
+        await loadUsers();
+      }
+    });
 
     const freqLabels = { daily: 'every day', every_3_days: 'every 3 days', weekly: 'every week', paused: 'paused' };
     async function saveDigestSettings() {
