@@ -9,23 +9,46 @@ import {
 } from './db.js';
 import { buildNotifiersForUser, runDigest } from './digest.js';
 import type { Notifier } from './notifiers/types.js';
+import { RateLimiter } from './rate-limit.js';
 import type { TelegramLinker } from './telegram-linker.js';
 import { renderUiHtml } from './ui.js';
 
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
+const UI_SECURITY_HEADERS: Record<string, string> = {
+  'Content-Type': 'text/html; charset=utf-8',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+};
 
 export interface AppDependencies {
   config: AppConfig;
   store: HighlightStore;
   telegramLinker?: TelegramLinker;
   notifierFactory?: (user: UserRecord) => Notifier[];
+  digestRateLimitPerHour?: number;
+  authFailLimitPer15Min?: number;
+}
+
+function getClientIp(req: IncomingMessage): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress ?? 'unknown';
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
@@ -111,8 +134,12 @@ export function createAppServer({
   store,
   telegramLinker,
   notifierFactory = (u) => buildNotifiersForUser(config, u),
+  digestRateLimitPerHour = 5,
+  authFailLimitPer15Min = 20,
 }: AppDependencies): Server {
   const requireAuth = Boolean(config.apiToken);
+  const digestLimiter = new RateLimiter(digestRateLimitPerHour, 60 * 60 * 1000);
+  const authFailLimiter = new RateLimiter(authFailLimitPer15Min, 15 * 60 * 1000);
 
   return createServer(async (req, res) => {
     const method = req.method ?? 'GET';
@@ -134,7 +161,7 @@ export function createAppServer({
     }
 
     if (method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, UI_SECURITY_HEADERS);
       res.end(renderUiHtml(requireAuth));
       return;
     }
@@ -142,6 +169,11 @@ export function createAppServer({
     if (url.pathname.startsWith('/api/')) {
       const user = authenticateUser(req, store, requireAuth);
       if (!user) {
+        const ip = getClientIp(req);
+        if (!authFailLimiter.allow(ip)) {
+          sendJson(res, 429, { error: 'Too many failed attempts. Please try again later.' });
+          return;
+        }
         const header = req.headers.authorization;
         const providedLen = header?.startsWith('Bearer ') ? header.slice(7).trim().length : 0;
         console.log(`[rekindle] 401 ${method} ${url.pathname} (hasAuth=${Boolean(header)}, providedLen=${providedLen})`);
@@ -274,8 +306,13 @@ export function createAppServer({
         }
 
         if (method === 'POST' && url.pathname === '/api/digest/send') {
+          if (!digestLimiter.allow(user.id)) {
+            sendJson(res, 429, { error: 'Too many manual digests. Try again in an hour.' });
+            return;
+          }
           const notifiers = notifierFactory(user);
           const result = await runDigest(store, user.id, notifiers, user.digestCount);
+          console.log(`[rekindle] digest (${user.username}): ${JSON.stringify(result)}`);
           sendJson(res, 200, result);
           return;
         }

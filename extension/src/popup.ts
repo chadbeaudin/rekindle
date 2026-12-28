@@ -220,7 +220,7 @@ async function persistDeliverySettings(): Promise<void> {
   populateFromMe(me);
 }
 
-for (const control of [tgEnabled, emailEnabled, digestCount, digestFrequency]) {
+for (const control of [tgEnabled, emailEnabled, emailTo, digestCount, digestFrequency]) {
   control.addEventListener('change', async () => {
     try {
       await persistDeliverySettings();

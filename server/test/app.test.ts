@@ -38,10 +38,43 @@ describe('HTTP API integration', () => {
     store.close();
   });
 
-  it('enforces bearer auth on /api/* and serves health and UI publicly', async () => {
+  it('enforces bearer auth on /api/* and serves health and UI with security headers', async () => {
     expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
-    expect((await fetch(`${baseUrl}/`)).status).toBe(200);
+    const ui = await fetch(`${baseUrl}/`);
+    expect(ui.status).toBe(200);
+    expect(ui.headers.get('x-frame-options')).toBe('DENY');
+    expect(ui.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(ui.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
     expect((await fetch(`${baseUrl}/api/stats`)).status).toBe(401);
+  });
+
+  it('rejects malformed or multi-recipient email addresses and rate-limits manual digests', async () => {
+    const adminHeaders = {
+      Authorization: 'Bearer admin-secret',
+      'Content-Type': 'application/json',
+    };
+
+    for (const badEmail of ['a@b.com,c@d.com', 'a@b.com\r\nBcc:x@y.com', '"Name" <a@b.com>']) {
+      const res = await fetch(`${baseUrl}/api/settings`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ emailTo: badEmail }),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    for (let i = 0; i < 5; i += 1) {
+      const res = await fetch(`${baseUrl}/api/digest/send`, {
+        method: 'POST',
+        headers: adminHeaders,
+      });
+      expect(res.status).toBe(200);
+    }
+    const throttled = await fetch(`${baseUrl}/api/digest/send`, {
+      method: 'POST',
+      headers: adminHeaders,
+    });
+    expect(throttled.status).toBe(429);
   });
 
   it('supports admin user creation, isolated per-user sync, settings, and digest delivery', async () => {
