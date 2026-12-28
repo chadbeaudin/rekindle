@@ -148,6 +148,12 @@ async function runSyncFromPopup(btn: HTMLButtonElement, finishWizard = false): P
   }
 }
 
+for (const input of [serverUrlInput, apiTokenInput]) {
+  input.addEventListener('input', () => {
+    void saveLocalSettings();
+  });
+}
+
 el<HTMLButtonElement>('connectBtn').addEventListener('click', async () => {
   const btn = el<HTMLButtonElement>('connectBtn');
   if (!serverUrlInput.value.trim()) {
@@ -199,22 +205,37 @@ el<HTMLButtonElement>('verifyTgBtn').addEventListener('click', async () => {
   }
 });
 
+async function persistDeliverySettings(): Promise<void> {
+  await serverApi('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({
+      telegramEnabled: tgEnabled.checked,
+      emailEnabled: emailEnabled.checked,
+      emailTo: emailTo.value.trim(),
+      digestCount: Math.max(1, Number(digestCount.value) || 3),
+      digestFrequency: digestFrequency.value,
+    }),
+  });
+  const me = await serverApi<MeResponse>('/api/me');
+  populateFromMe(me);
+}
+
+for (const control of [tgEnabled, emailEnabled, digestCount, digestFrequency]) {
+  control.addEventListener('change', async () => {
+    try {
+      await persistDeliverySettings();
+      setStatus('Preferences saved.', 'ok');
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'Could not save settings.', 'error');
+    }
+  });
+}
+
 el<HTMLButtonElement>('saveStep2Btn').addEventListener('click', async () => {
   const btn = el<HTMLButtonElement>('saveStep2Btn');
   btn.disabled = true;
   try {
-    await serverApi('/api/settings', {
-      method: 'POST',
-      body: JSON.stringify({
-        telegramEnabled: tgEnabled.checked,
-        emailEnabled: emailEnabled.checked,
-        emailTo: emailTo.value.trim(),
-        digestCount: Math.max(1, Number(digestCount.value) || 3),
-        digestFrequency: digestFrequency.value,
-      }),
-    });
-    const me = await serverApi<MeResponse>('/api/me');
-    populateFromMe(me);
+    await persistDeliverySettings();
     setStatus('Delivery preferences saved.', 'ok');
     showView('step3');
   } catch (err) {
@@ -271,6 +292,11 @@ el<HTMLButtonElement>('dashTestBtn').addEventListener('click', async () => {
   } finally {
     btn.disabled = false;
   }
+});
+
+el<HTMLButtonElement>('editDeliveryBtn').addEventListener('click', () => {
+  setStatus('');
+  showView('step2');
 });
 
 el<HTMLButtonElement>('openWebBtn').addEventListener('click', () => {
