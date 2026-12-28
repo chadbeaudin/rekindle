@@ -10,7 +10,7 @@ const DEFAULT_SETTINGS: ExtensionSettings = {
 };
 
 async function getSettings(): Promise<ExtensionSettings> {
-  const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const stored = await chrome.storage.local.get({ ...DEFAULT_SETTINGS });
   return {
     serverUrl: String(stored.serverUrl || DEFAULT_SETTINGS.serverUrl),
     apiToken: String(stored.apiToken || DEFAULT_SETTINGS.apiToken),
