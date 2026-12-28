@@ -83,6 +83,14 @@
         <label class="check-label"><input id="emailEnabled" type="checkbox" /> Email</label>
       </div>
       <input id="emailTo" type="email" placeholder="you@example.com" />
+      <div id="emailCodeBox" class="hidden">
+        <label for="emailCode">Enter the 6-digit code we emailed you</label>
+        <input id="emailCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" />
+        <div class="row" style="margin-top:8px;">
+          <button id="verifyEmailBtn">Confirm Email</button>
+          <button id="resendEmailBtn">Send New Code</button>
+        </div>
+      </div>
     </div>
 
     <div class="card">

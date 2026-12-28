@@ -1,4 +1,4 @@
-import { DEFAULT_API_TOKEN, DEFAULT_SERVER_URL } from './defaults';
+import { DEFAULT_SERVER_URL } from './defaults';
 import type { SyncStatus } from './sync';
 
 interface MeResponse {
@@ -11,6 +11,7 @@ interface MeResponse {
     digestFrequency: string;
     emailEnabled: boolean;
     emailTo: string | null;
+    emailVerified: boolean;
     telegramEnabled: boolean;
     telegramConnected: boolean;
     lastSyncAt: string | null;
@@ -43,6 +44,8 @@ const tgPill = el<HTMLSpanElement>('tgPill');
 const emailCard = el<HTMLDivElement>('emailCard');
 const emailEnabled = el<HTMLInputElement>('emailEnabled');
 const emailTo = el<HTMLInputElement>('emailTo');
+const emailCodeBox = el<HTMLDivElement>('emailCodeBox');
+const emailCode = el<HTMLInputElement>('emailCode');
 const digestCount = el<HTMLInputElement>('digestCount');
 const digestFrequency = el<HTMLSelectElement>('digestFrequency');
 const intervalSelect = el<HTMLSelectElement>('intervalHours');
@@ -103,6 +106,10 @@ async function serverApi<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
+function needsEmailCode(me: MeResponse | null): boolean {
+  return Boolean(me?.user.emailTo && !me.user.emailVerified);
+}
+
 function populateFromMe(me: MeResponse): void {
   currentMe = me;
   const u = me.user;
@@ -115,6 +122,7 @@ function populateFromMe(me: MeResponse): void {
 
   emailEnabled.checked = u.emailEnabled;
   emailTo.value = u.emailTo ?? '';
+  emailCodeBox.classList.toggle('hidden', !needsEmailCode(me));
   digestCount.value = String(u.digestCount);
   digestFrequency.value = u.digestFrequency || 'daily';
 
@@ -126,11 +134,15 @@ function populateFromMe(me: MeResponse): void {
 
   const channels = [
     u.telegramEnabled && u.telegramConnected ? 'Telegram' : null,
-    u.emailEnabled && u.emailTo ? `Email (${u.emailTo})` : null,
+    u.emailEnabled && u.emailVerified ? `Email (${u.emailTo})` : null,
   ].filter(Boolean);
-  el<HTMLDivElement>('dashChannels').textContent = channels.length
+  const delivering = channels.length
     ? `Delivering via: ${channels.join(' + ')}`
     : 'No delivery channel enabled yet — open Setup Guide to connect Telegram or Email.';
+  el<HTMLDivElement>('dashChannels').textContent =
+    u.emailEnabled && needsEmailCode(me)
+      ? `${delivering} Your email still needs confirming — open Delivery & Schedule and enter the code we sent you.`
+      : delivering;
 }
 
 async function runSyncFromPopup(btn: HTMLButtonElement, finishWizard = false): Promise<void> {
@@ -206,7 +218,7 @@ el<HTMLButtonElement>('verifyTgBtn').addEventListener('click', async () => {
 });
 
 async function persistDeliverySettings(): Promise<void> {
-  await serverApi('/api/settings', {
+  const saved = await serverApi<{ emailCodeFailed: boolean }>('/api/settings', {
     method: 'POST',
     body: JSON.stringify({
       telegramEnabled: tgEnabled.checked,
@@ -216,26 +228,62 @@ async function persistDeliverySettings(): Promise<void> {
       digestFrequency: digestFrequency.value,
     }),
   });
-  const me = await serverApi<MeResponse>('/api/me');
-  populateFromMe(me);
+  await refreshMe();
+  if (saved.emailCodeFailed) {
+    throw new Error('Could not send the confirmation email. Click Send New Code to try again.');
+  }
 }
+
+async function refreshMe(): Promise<void> {
+  populateFromMe(await serverApi<MeResponse>('/api/me'));
+}
+
+const EMAIL_CODE_PROMPT = 'Check your inbox and enter the 6-digit code to confirm your email.';
 
 for (const control of [tgEnabled, emailEnabled, emailTo, digestCount, digestFrequency]) {
   control.addEventListener('change', async () => {
     try {
       await persistDeliverySettings();
-      setStatus('Preferences saved.', 'ok');
+      if (control === emailTo && needsEmailCode(currentMe)) {
+        setStatus(EMAIL_CODE_PROMPT);
+      } else {
+        setStatus('Preferences saved.', 'ok');
+      }
     } catch (err) {
       setStatus(err instanceof Error ? err.message : 'Could not save settings.', 'error');
     }
   });
 }
 
+el<HTMLButtonElement>('verifyEmailBtn').addEventListener('click', async () => {
+  try {
+    await serverApi('/api/email/verify', { method: 'POST', body: JSON.stringify({ code: emailCode.value }) });
+    emailCode.value = '';
+    await refreshMe();
+    setStatus('Email confirmed!', 'ok');
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : 'Could not confirm your email.', 'error');
+  }
+});
+
+el<HTMLButtonElement>('resendEmailBtn').addEventListener('click', async () => {
+  try {
+    await serverApi('/api/email/resend', { method: 'POST' });
+    setStatus('Sent a new code. Check your inbox.', 'ok');
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : 'Could not send a new code.', 'error');
+  }
+});
+
 el<HTMLButtonElement>('saveStep2Btn').addEventListener('click', async () => {
   const btn = el<HTMLButtonElement>('saveStep2Btn');
   btn.disabled = true;
   try {
     await persistDeliverySettings();
+    if (emailEnabled.checked && needsEmailCode(currentMe)) {
+      setStatus(EMAIL_CODE_PROMPT);
+      return;
+    }
     setStatus('Delivery preferences saved.', 'ok');
     showView('step3');
   } catch (err) {
@@ -312,14 +360,14 @@ openWizardBtn.addEventListener('click', () => {
 async function init(): Promise<void> {
   const stored = await chrome.storage.local.get({
     serverUrl: DEFAULT_SERVER_URL,
-    apiToken: DEFAULT_API_TOKEN,
+    apiToken: '',
     intervalHours: 6,
     setupComplete: false,
     syncStatus: undefined,
   });
 
   serverUrlInput.value = String(stored.serverUrl || DEFAULT_SERVER_URL);
-  apiTokenInput.value = String(stored.apiToken || DEFAULT_API_TOKEN);
+  apiTokenInput.value = String(stored.apiToken);
   intervalSelect.value = String(closestInterval(Number(stored.intervalHours) || 6));
 
   if (stored.setupComplete && serverUrlInput.value && apiTokenInput.value) {
