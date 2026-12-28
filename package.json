@@ -20,7 +20,7 @@
   "devDependencies": {
     "@types/chrome": "^0.0.320",
     "@types/node": "^24.19.5",
-    "@types/nodemailer": "^6.4.17",
+    "@types/nodemailer": "^8.0.2",
     "esbuild": "^0.28.2",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
