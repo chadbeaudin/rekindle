@@ -27,6 +27,19 @@ export interface AppConfig {
   telegram?: TelegramConfig;
 }
 
+const MIN_API_TOKEN_LENGTH = 16;
+const PLACEHOLDER_API_TOKENS = ['change-me-to-a-random-secret', 'replace-with-a-random-secret'];
+
+function requireApiToken(value: string | undefined): string {
+  const token = value?.trim() ?? '';
+  if (token.length < MIN_API_TOKEN_LENGTH || PLACEHOLDER_API_TOKENS.includes(token)) {
+    throw new Error(
+      `API_TOKEN must be set to a random secret of at least ${MIN_API_TOKEN_LENGTH} characters. Generate one with: openssl rand -hex 24`,
+    );
+  }
+  return token;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const email =
     env.SMTP_HOST && env.EMAIL_FROM
@@ -50,7 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   return {
     port: Number(env.PORT || 3456),
-    apiToken: env.API_TOKEN ?? '',
+    apiToken: requireApiToken(env.API_TOKEN),
     dbPath: env.DB_PATH || './data/rekindle.db',
     digestCron: env.DIGEST_CRON || '0 8 * * *',
     digestCount: Math.max(1, Number(env.DIGEST_COUNT || 3)),

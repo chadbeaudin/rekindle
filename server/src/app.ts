@@ -3,15 +3,17 @@ import type { AppConfig } from './config.js';
 import {
   ADMIN_USER_ID,
   isDigestFrequency,
+  StorageLimitError,
   type HighlightStore,
   type SyncBookInput,
   type UserRecord,
 } from './db.js';
 import { buildNotifiersForUser, runDigest } from './digest.js';
+import { sendEmailCode } from './notifiers/email.js';
 import type { Notifier } from './notifiers/types.js';
 import { RateLimiter } from './rate-limit.js';
 import type { TelegramLinker } from './telegram-linker.js';
-import { renderUiHtml } from './ui.js';
+import { renderUiHtml, UI_SCRIPT_CSP_HASH } from './ui.js';
 
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
@@ -22,14 +24,17 @@ const UI_SECURITY_HEADERS: Record<string, string> = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+    `default-src 'none'; script-src '${UI_SCRIPT_CSP_HASH}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
 };
+
+const FIELD_LIMITS = { asin: 64, title: 1_000, author: 1_000, text: 20_000, note: 20_000, location: 200, color: 50 };
 
 export interface AppDependencies {
   config: AppConfig;
   store: HighlightStore;
   telegramLinker?: TelegramLinker;
   notifierFactory?: (user: UserRecord) => Notifier[];
+  emailCodeSender?: (recipient: string, code: string) => Promise<void>;
   digestRateLimitPerHour?: number;
   authFailLimitPer15Min?: number;
 }
@@ -56,14 +61,15 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-function authenticateUser(
-  req: IncomingMessage,
-  store: HighlightStore,
-  requireAuth: boolean,
-): UserRecord | null {
-  if (!requireAuth) {
-    return store.getUserById(ADMIN_USER_ID);
+function parseUrl(req: IncomingMessage): URL | null {
+  try {
+    return new URL(req.url ?? '/', 'http://localhost');
+  } catch {
+    return null;
   }
+}
+
+function authenticateUser(req: IncomingMessage, store: HighlightStore): UserRecord | null {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
@@ -85,6 +91,10 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return raw ? JSON.parse(raw) : {};
 }
 
+function clippedOrNull(value: unknown, maxLength: number): string | null {
+  return typeof value === 'string' ? value.slice(0, maxLength) : null;
+}
+
 function validateSyncPayload(body: unknown): SyncBookInput[] | null {
   if (!body || typeof body !== 'object' || !Array.isArray((body as { books?: unknown }).books)) {
     return null;
@@ -103,15 +113,15 @@ function validateSyncPayload(body: unknown): SyncBookInput[] | null {
           Boolean(h) && typeof h === 'object' && typeof (h as Record<string, unknown>).text === 'string',
       )
       .map((h) => ({
-        text: String(h.text),
-        note: typeof h.note === 'string' ? h.note : null,
-        location: typeof h.location === 'string' ? h.location : null,
-        color: typeof h.color === 'string' ? h.color : null,
+        text: String(h.text).slice(0, FIELD_LIMITS.text),
+        note: clippedOrNull(h.note, FIELD_LIMITS.note),
+        location: clippedOrNull(h.location, FIELD_LIMITS.location),
+        color: clippedOrNull(h.color, FIELD_LIMITS.color),
       }));
     valid.push({
-      asin: b.asin,
-      title: b.title,
-      author: typeof b.author === 'string' ? b.author : 'Unknown',
+      asin: b.asin.slice(0, FIELD_LIMITS.asin),
+      title: b.title.slice(0, FIELD_LIMITS.title),
+      author: clippedOrNull(b.author, FIELD_LIMITS.author) ?? 'Unknown',
       highlights,
     });
   }
@@ -124,6 +134,7 @@ function formatUserSettings(user: UserRecord) {
     digestFrequency: user.digestFrequency,
     emailEnabled: user.emailEnabled,
     emailTo: user.emailTo,
+    emailVerified: user.emailVerified,
     telegramEnabled: user.telegramEnabled,
     telegramConnected: Boolean(user.telegramChatId),
   };
@@ -134,16 +145,31 @@ export function createAppServer({
   store,
   telegramLinker,
   notifierFactory = (u) => buildNotifiersForUser(config, u),
+  emailCodeSender = (recipient, code) => sendEmailCode(config.email!, recipient, code),
   digestRateLimitPerHour = 5,
   authFailLimitPer15Min = 20,
 }: AppDependencies): Server {
-  const requireAuth = Boolean(config.apiToken);
   const digestLimiter = new RateLimiter(digestRateLimitPerHour, 60 * 60 * 1000);
   const authFailLimiter = new RateLimiter(authFailLimitPer15Min, 15 * 60 * 1000);
+  const emailCodeLimiter = new RateLimiter(5, 60 * 60 * 1000);
 
-  return createServer(async (req, res) => {
+  async function deliverEmailCode(user: UserRecord, recipient: string): Promise<boolean> {
+    try {
+      await emailCodeSender(recipient, store.createEmailCode(user.id));
+      return true;
+    } catch (err) {
+      console.error(`[rekindle] confirmation email failed (${user.username}):`, err);
+      return false;
+    }
+  }
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? 'GET';
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const url = parseUrl(req);
+    if (!url) {
+      sendJson(res, 400, { error: 'Bad request' });
+      return;
+    }
 
     if (method === 'OPTIONS') {
       res.writeHead(204, {
@@ -162,12 +188,12 @@ export function createAppServer({
 
     if (method === 'GET' && url.pathname === '/') {
       res.writeHead(200, UI_SECURITY_HEADERS);
-      res.end(renderUiHtml(requireAuth));
+      res.end(renderUiHtml());
       return;
     }
 
     if (url.pathname.startsWith('/api/')) {
-      const user = authenticateUser(req, store, requireAuth);
+      const user = authenticateUser(req, store);
       if (!user) {
         const ip = getClientIp(req);
         if (!authFailLimiter.allow(ip)) {
@@ -275,8 +301,47 @@ export function createAppServer({
             patch.telegramEnabled = Boolean(body.telegramEnabled);
           }
 
+          const newEmail = patch.emailTo && patch.emailTo !== user.emailTo ? patch.emailTo : null;
+          if (newEmail && !config.email) {
+            sendJson(res, 400, { error: 'Email is not configured on this server' });
+            return;
+          }
+          if (newEmail && !emailCodeLimiter.allow(user.id)) {
+            sendJson(res, 429, { error: 'Too many confirmation emails. Try again in an hour.' });
+            return;
+          }
+
           const updated = store.updateUserSettings(user.id, patch)!;
-          sendJson(res, 200, formatUserSettings(updated));
+          const emailCodeFailed = newEmail !== null && !(await deliverEmailCode(user, newEmail));
+          sendJson(res, 200, { ...formatUserSettings(updated), emailCodeFailed });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/api/email/resend') {
+          if (!config.email || !user.emailTo || user.emailVerified) {
+            sendJson(res, 400, { error: 'There is no email address waiting to be confirmed' });
+            return;
+          }
+          if (!emailCodeLimiter.allow(user.id)) {
+            sendJson(res, 429, { error: 'Too many confirmation emails. Try again in an hour.' });
+            return;
+          }
+          if (!(await deliverEmailCode(user, user.emailTo))) {
+            sendJson(res, 502, { error: 'Could not send the confirmation email. Check the address and try again.' });
+            return;
+          }
+          sendJson(res, 200, { sent: true });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/api/email/verify') {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const code = typeof body.code === 'string' ? body.code.trim() : '';
+          if (!store.verifyEmailCode(user.id, code)) {
+            sendJson(res, 400, { error: 'That code is wrong or has expired. Check it or send a new one.' });
+            return;
+          }
+          sendJson(res, 200, formatUserSettings(store.getUserById(user.id)!));
           return;
         }
 
@@ -352,6 +417,17 @@ export function createAppServer({
             return;
           }
 
+          const resetMatch = url.pathname.match(/^\/api\/admin\/users\/([^/]+)\/reset-password$/);
+          if (method === 'POST' && resetMatch) {
+            const token = store.resetUserToken(decodeURIComponent(resetMatch[1]));
+            if (!token) {
+              sendJson(res, 404, { error: 'User not found' });
+              return;
+            }
+            sendJson(res, 200, { token });
+            return;
+          }
+
           if (method === 'DELETE' && url.pathname.startsWith('/api/admin/users/')) {
             const targetId = decodeURIComponent(url.pathname.slice('/api/admin/users/'.length));
             if (!targetId || targetId === ADMIN_USER_ID) {
@@ -369,11 +445,23 @@ export function createAppServer({
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Internal error';
-        sendJson(res, message === 'Payload too large' ? 413 : 500, { error: message });
+        const tooLarge = err instanceof StorageLimitError || message === 'Payload too large';
+        sendJson(res, tooLarge ? 413 : 500, { error: message });
         return;
       }
     }
 
     sendJson(res, 404, { error: 'Not found' });
+  }
+
+  return createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      console.error('[rekindle] request failed:', err);
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        sendJson(res, 500, { error: 'Internal error' });
+      }
+    });
   });
 }

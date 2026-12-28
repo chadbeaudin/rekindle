@@ -1,4 +1,282 @@
-export function renderUiHtml(requiresAuth: boolean): string {
+import { createHash } from 'node:crypto';
+
+const UI_SCRIPT = `
+    const getToken = () => localStorage.getItem('rekindle_token') || '';
+    const headers = () => {
+      const t = getToken();
+      return t ? { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+    };
+    let tokenPromptPromise = null;
+    function requestToken(previousToken) {
+      if (getToken() && getToken() !== previousToken) return Promise.resolve(getToken());
+      if (!tokenPromptPromise) {
+        tokenPromptPromise = Promise.resolve().then(() => {
+          const entered = prompt('Enter your Rekindle Access Password:');
+          if (entered && entered.trim()) {
+            localStorage.setItem('rekindle_token', entered.trim());
+            return entered.trim();
+          }
+          return '';
+        }).finally(() => { tokenPromptPromise = null; });
+      }
+      return tokenPromptPromise;
+    }
+    async function api(path, opts = {}) {
+      const usedToken = getToken();
+      const res = await fetch(path, { ...opts, headers: { ...headers(), ...(opts.headers || {}) } });
+      if (res.status === 401) {
+        const nextToken = await requestToken(usedToken);
+        if (nextToken && nextToken !== usedToken) {
+          return api(path, opts);
+        }
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || ('HTTP ' + res.status));
+      }
+      return res.json();
+    }
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const setStatus = (msg) => { document.getElementById('status').textContent = msg; };
+
+    let meData = null;
+
+    function showEmailCodeRow(settings) {
+      const pending = meData.capabilities.emailAvailable && settings.emailTo && !settings.emailVerified;
+      document.getElementById('emailCodeRow').classList.toggle('hidden', !pending);
+      return pending;
+    }
+
+    function showNewPassword(username, token) {
+      document.getElementById('newPasswordLabel').textContent = 'Access Password for @' + username + ' (shown only once):';
+      document.getElementById('newPassword').textContent = token;
+      document.getElementById('newPasswordRow').classList.remove('hidden');
+    }
+
+    async function loadMe() {
+      meData = await api('/api/me');
+      const u = meData.user;
+      document.getElementById('userName').textContent = '· @' + u.username;
+      document.getElementById('digestCount').value = u.digestCount;
+      document.getElementById('digestFrequency').value = u.digestFrequency || 'daily';
+      document.getElementById('emailEnabled').checked = u.emailEnabled;
+      document.getElementById('emailTo').value = u.emailTo || '';
+      showEmailCodeRow(u);
+      document.getElementById('telegramEnabled').checked = u.telegramEnabled;
+      document.getElementById('telegramState').textContent = u.telegramConnected ? 'Connected' : 'Not connected yet';
+      document.getElementById('emailRow').classList.toggle('hidden', !meData.capabilities.emailAvailable);
+      document.getElementById('telegramRow').classList.toggle('hidden', !meData.capabilities.telegramAvailable);
+      document.getElementById('usersBtn').classList.toggle('hidden', !u.isAdmin);
+      if (u.isAdmin) {
+        document.getElementById('usersPanel').classList.remove('hidden');
+        await loadUsers();
+      }
+    }
+
+    async function load() {
+      const q = document.getElementById('search').value.trim();
+      const book = document.getElementById('bookFilter').value;
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      if (book) params.set('book', book);
+      const [stats, highlights] = await Promise.all([api('/api/stats'), api('/api/highlights?' + params)]);
+      document.getElementById('stats').textContent =
+        stats.totalHighlights + ' highlights across ' + stats.totalBooks + ' books' +
+        (stats.lastSyncAt ? ' · Last sync ' + new Date(stats.lastSyncAt).toLocaleString() : '');
+      const list = document.getElementById('list');
+      if (!highlights.length) {
+        list.innerHTML = '<div class="empty">No highlights yet. Use the Rekindle Chrome extension to sync your Kindle notebook.</div>';
+        return;
+      }
+      list.innerHTML = highlights.map((h) =>
+        '<div class="card">' +
+          '<p class="quote">' + esc(h.text) + '</p>' +
+          (h.note ? '<p class="note">Note: ' + esc(h.note) + '</p>' : '') +
+          '<p class="meta"><strong>' + esc(h.bookTitle) + '</strong> — ' + esc(h.bookAuthor) +
+          (h.location ? ' · ' + esc(h.location) : '') + '</p>' +
+        '</div>'
+      ).join('');
+    }
+
+    async function loadBooks() {
+      const books = await api('/api/books');
+      const sel = document.getElementById('bookFilter');
+      sel.innerHTML = '<option value="">All books (' + books.length + ')</option>' +
+        books.map((b) => '<option value="' + esc(b.asin) + '">' + esc(b.title) + ' (' + b.highlightCount + ')</option>').join('');
+    }
+
+    async function loadUsers() {
+      const users = await api('/api/admin/users');
+      if (!users.length) {
+        document.getElementById('usersList').innerHTML = '<div style="color:var(--muted);font-size:13px;">No users yet. Create a username above to generate an Access Password.</div>';
+        return;
+      }
+      document.getElementById('usersList').innerHTML = users.map((u) => {
+        const channels = [u.telegramEnabled && u.telegramConnected ? 'Telegram' : null, u.emailEnabled && u.emailVerified ? 'Email' : null].filter(Boolean).join(', ') || 'None';
+        return '<div class="user-row">' +
+          '<div><strong>@' + esc(u.username) + '</strong>' +
+            '<div style="color:var(--muted);">' + u.totalHighlights + ' highlights · ' + esc(channels) + '</div></div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button data-reset-id="' + esc(u.id) + '" data-username="' + esc(u.username) + '">Reset Password</button>' +
+            '<button class="danger" data-delete-id="' + esc(u.id) + '" data-username="' + esc(u.username) + '">Remove</button>' +
+          '</div></div>';
+      }).join('');
+    }
+
+    document.getElementById('usersList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.resetId) {
+        if (!confirm('Give @' + btn.dataset.username + ' a new Access Password? The old one stops working immediately.')) return;
+        try {
+          const reset = await api('/api/admin/users/' + encodeURIComponent(btn.dataset.resetId) + '/reset-password', { method: 'POST' });
+          showNewPassword(btn.dataset.username, reset.token);
+          setStatus('Reset password for @' + btn.dataset.username + '.');
+        } catch (err) { setStatus(err.message); }
+        return;
+      }
+      if (btn.dataset.deleteId) {
+        if (!confirm('Remove @' + btn.dataset.username + ' and all their synced highlights?')) return;
+        await api('/api/admin/users/' + encodeURIComponent(btn.dataset.deleteId), { method: 'DELETE' });
+        setStatus('Removed @' + btn.dataset.username + '.');
+        await loadUsers();
+      }
+    });
+
+    document.getElementById('copyPasswordBtn').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById('newPassword').textContent);
+        setStatus('Copied password.');
+      } catch {
+        setStatus('Clipboard blocked — click the password and press Cmd+C.');
+      }
+    });
+
+    const freqLabels = { daily: 'every day', every_3_days: 'every 3 days', weekly: 'every week', paused: 'paused' };
+    async function saveDigestSettings() {
+      const count = Number(document.getElementById('digestCount').value);
+      const freq = document.getElementById('digestFrequency').value;
+      if (!count || count < 1 || count > 50) return;
+      try {
+        const saved = await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ digestCount: count, digestFrequency: freq }),
+        });
+        setStatus(saved.digestFrequency === 'paused'
+          ? 'Scheduled digests paused.'
+          : 'Digest set to ' + saved.digestCount + ' highlights ' + (freqLabels[saved.digestFrequency] || saved.digestFrequency) + '.');
+      } catch (err) {
+        setStatus('Failed to save setting: ' + err.message);
+      }
+    }
+
+    document.getElementById('digestCount').addEventListener('change', saveDigestSettings);
+    document.getElementById('digestFrequency').addEventListener('change', saveDigestSettings);
+    document.getElementById('deliveryBtn').addEventListener('click', () => {
+      document.getElementById('deliveryPanel').classList.toggle('hidden');
+    });
+    document.getElementById('usersBtn').addEventListener('click', async () => {
+      const panel = document.getElementById('usersPanel');
+      panel.classList.toggle('hidden');
+      if (!panel.classList.contains('hidden')) await loadUsers();
+    });
+    document.getElementById('addUserBtn').addEventListener('click', async () => {
+      const input = document.getElementById('newUsername');
+      const username = input.value.trim();
+      if (!username) return;
+      try {
+        const created = await api('/api/admin/users', { method: 'POST', body: JSON.stringify({ username }) });
+        input.value = '';
+        showNewPassword(created.username, created.token);
+        setStatus('Created @' + created.username + '. Copy their Access Password now, it is only shown once.');
+        await loadUsers();
+      } catch (err) { setStatus(err.message); }
+    });
+    document.getElementById('saveEmailBtn').addEventListener('click', async () => {
+      try {
+        const saved = await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({
+            emailEnabled: document.getElementById('emailEnabled').checked,
+            emailTo: document.getElementById('emailTo').value.trim(),
+          }),
+        });
+        const pending = showEmailCodeRow(saved);
+        if (saved.emailCodeFailed) setStatus('Could not send the confirmation email. Click Send New Code to try again.');
+        else setStatus(pending ? 'Check your inbox for a confirmation code.' : 'Email settings saved.');
+      } catch (err) { setStatus(err.message); }
+    });
+    document.getElementById('verifyEmailBtn').addEventListener('click', async () => {
+      try {
+        const saved = await api('/api/email/verify', {
+          method: 'POST',
+          body: JSON.stringify({ code: document.getElementById('emailCode').value }),
+        });
+        showEmailCodeRow(saved);
+        document.getElementById('emailCode').value = '';
+        setStatus('Email confirmed!');
+      } catch (err) { setStatus(err.message); }
+    });
+    document.getElementById('resendEmailBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/email/resend', { method: 'POST' });
+        setStatus('Sent a new confirmation code.');
+      } catch (err) { setStatus(err.message); }
+    });
+    document.getElementById('telegramEnabled').addEventListener('change', async (e) => {
+      await api('/api/settings', { method: 'POST', body: JSON.stringify({ telegramEnabled: e.target.checked }) });
+      setStatus('Telegram delivery ' + (e.target.checked ? 'enabled' : 'disabled') + '.');
+    });
+    document.getElementById('connectTgBtn').addEventListener('click', async () => {
+      try {
+        const info = await api('/api/telegram/link-url', { method: 'POST' });
+        window.open(info.url, '_blank');
+        document.getElementById('verifyTgBtn').classList.remove('hidden');
+        setStatus('Tap Start in Telegram, then click "I tapped Start — Verify".');
+      } catch (err) { setStatus(err.message); }
+    });
+    document.getElementById('verifyTgBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/telegram/verify', { method: 'POST' });
+        if (res.connected) {
+          document.getElementById('telegramState').textContent = 'Connected';
+          document.getElementById('telegramEnabled').checked = true;
+          document.getElementById('verifyTgBtn').classList.add('hidden');
+          setStatus('Telegram connected!');
+        } else {
+          setStatus('Not linked yet — make sure you tapped Start in Telegram, then try again.');
+        }
+      } catch (err) { setStatus(err.message); }
+    });
+
+    let timer;
+    document.getElementById('search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(load, 200); });
+    document.getElementById('bookFilter').addEventListener('change', load);
+    document.getElementById('tokenBtn').addEventListener('click', () => {
+      const entered = prompt('Enter your Rekindle Access Password:', getToken());
+      if (entered !== null) { localStorage.setItem('rekindle_token', entered.trim()); init(); }
+    });
+    document.getElementById('digestBtn').addEventListener('click', async () => {
+      setStatus('Sending digest...');
+      try {
+        const res = await api('/api/digest/send', { method: 'POST' });
+        setStatus(res.results.length
+          ? 'Sent ' + res.highlightsSent + ' highlights: ' + res.results.map((r) => r.channel + (r.ok ? ' ok' : ' failed (' + r.error + ')')).join(', ')
+          : 'No delivery channels enabled. Click Delivery to connect Telegram or Email.');
+      } catch (e) {
+        setStatus('Failed: ' + e.message);
+      }
+    });
+    async function init() {
+      try { await Promise.all([loadMe(), loadBooks(), load()]); }
+      catch (e) { setStatus('Error: ' + e.message); }
+    }
+    init();
+  `;
+
+export const UI_SCRIPT_CSP_HASH = `sha256-${createHash('sha256').update(UI_SCRIPT).digest('base64')}`;
+
+export function renderUiHtml(): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -53,7 +331,7 @@ export function renderUiHtml(requiresAuth: boolean): string {
       </select>
       <button id="deliveryBtn">Delivery</button>
       <button id="usersBtn" class="hidden">Users</button>
-      ${requiresAuth ? '<button id="tokenBtn">Switch User</button>' : ''}
+      <button id="tokenBtn">Switch User</button>
       <button class="primary" id="digestBtn">Send Digest Now</button>
     </div>
   </header>
@@ -64,6 +342,12 @@ export function renderUiHtml(requiresAuth: boolean): string {
         <label style="display:flex;align-items:center;gap:6px;"><input id="emailEnabled" type="checkbox" /> Email</label>
         <input id="emailTo" type="email" placeholder="you@example.com" style="flex:1;min-width:220px;" />
         <button id="saveEmailBtn">Save Email</button>
+      </div>
+      <div id="emailCodeRow" class="row hidden">
+        <span style="font-size:13px;color:var(--muted);">Enter the 6-digit code we emailed you:</span>
+        <input id="emailCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" style="width:100px;" />
+        <button id="verifyEmailBtn">Confirm Email</button>
+        <button id="resendEmailBtn">Send New Code</button>
       </div>
       <div id="telegramRow" class="row">
         <label style="display:flex;align-items:center;gap:6px;"><input id="telegramEnabled" type="checkbox" /> Telegram</label>
@@ -78,6 +362,11 @@ export function renderUiHtml(requiresAuth: boolean): string {
         <input id="newUsername" type="text" placeholder="Username (e.g. chad)" style="flex:1;min-width:160px;" />
         <button class="primary" id="addUserBtn">Create User</button>
       </div>
+      <div id="newPasswordRow" class="row hidden">
+        <span id="newPasswordLabel" style="font-size:13px;"></span>
+        <code id="newPassword" style="user-select:all;"></code>
+        <button id="copyPasswordBtn">Copy Password</button>
+      </div>
       <div id="usersList"></div>
     </div>
     <div class="controls">
@@ -87,241 +376,7 @@ export function renderUiHtml(requiresAuth: boolean): string {
     <div class="status" id="status"></div>
     <div id="list"></div>
   </main>
-  <script>
-    const requiresAuth = ${JSON.stringify(requiresAuth)};
-    const getToken = () => localStorage.getItem('rekindle_token') || '';
-    const headers = () => {
-      const t = getToken();
-      return t ? { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
-    };
-    let tokenPromptPromise = null;
-    function requestToken(previousToken) {
-      if (getToken() && getToken() !== previousToken) return Promise.resolve(getToken());
-      if (!tokenPromptPromise) {
-        tokenPromptPromise = Promise.resolve().then(() => {
-          const entered = prompt('Enter your Rekindle Access Password:');
-          if (entered && entered.trim()) {
-            localStorage.setItem('rekindle_token', entered.trim());
-            return entered.trim();
-          }
-          return '';
-        }).finally(() => { tokenPromptPromise = null; });
-      }
-      return tokenPromptPromise;
-    }
-    async function api(path, opts = {}) {
-      const usedToken = getToken();
-      const res = await fetch(path, { ...opts, headers: { ...headers(), ...(opts.headers || {}) } });
-      if (res.status === 401 && requiresAuth) {
-        const nextToken = await requestToken(usedToken);
-        if (nextToken && nextToken !== usedToken) {
-          return api(path, opts);
-        }
-      }
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || ('HTTP ' + res.status));
-      }
-      return res.json();
-    }
-    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    const setStatus = (msg) => { document.getElementById('status').textContent = msg; };
-
-    let meData = null;
-
-    async function loadMe() {
-      meData = await api('/api/me');
-      const u = meData.user;
-      document.getElementById('userName').textContent = '· @' + u.username;
-      document.getElementById('digestCount').value = u.digestCount;
-      document.getElementById('digestFrequency').value = u.digestFrequency || 'daily';
-      document.getElementById('emailEnabled').checked = u.emailEnabled;
-      document.getElementById('emailTo').value = u.emailTo || '';
-      document.getElementById('telegramEnabled').checked = u.telegramEnabled;
-      document.getElementById('telegramState').textContent = u.telegramConnected ? 'Connected' : 'Not connected yet';
-      document.getElementById('emailRow').classList.toggle('hidden', !meData.capabilities.emailAvailable);
-      document.getElementById('telegramRow').classList.toggle('hidden', !meData.capabilities.telegramAvailable);
-      document.getElementById('usersBtn').classList.toggle('hidden', !u.isAdmin);
-      if (u.isAdmin) {
-        document.getElementById('usersPanel').classList.remove('hidden');
-        await loadUsers();
-      }
-    }
-
-    async function load() {
-      const q = document.getElementById('search').value.trim();
-      const book = document.getElementById('bookFilter').value;
-      const params = new URLSearchParams();
-      if (q) params.set('q', q);
-      if (book) params.set('book', book);
-      const [stats, highlights] = await Promise.all([api('/api/stats'), api('/api/highlights?' + params)]);
-      document.getElementById('stats').textContent =
-        stats.totalHighlights + ' highlights across ' + stats.totalBooks + ' books' +
-        (stats.lastSyncAt ? ' · Last sync ' + new Date(stats.lastSyncAt).toLocaleString() : '');
-      const list = document.getElementById('list');
-      if (!highlights.length) {
-        list.innerHTML = '<div class="empty">No highlights yet. Use the Rekindle Chrome extension to sync your Kindle notebook.</div>';
-        return;
-      }
-      list.innerHTML = highlights.map((h) =>
-        '<div class="card">' +
-          '<p class="quote">' + esc(h.text) + '</p>' +
-          (h.note ? '<p class="note">Note: ' + esc(h.note) + '</p>' : '') +
-          '<p class="meta"><strong>' + esc(h.bookTitle) + '</strong> — ' + esc(h.bookAuthor) +
-          (h.location ? ' · ' + esc(h.location) : '') + '</p>' +
-        '</div>'
-      ).join('');
-    }
-
-    async function loadBooks() {
-      const books = await api('/api/books');
-      const sel = document.getElementById('bookFilter');
-      sel.innerHTML = '<option value="">All books (' + books.length + ')</option>' +
-        books.map((b) => '<option value="' + esc(b.asin) + '">' + esc(b.title) + ' (' + b.highlightCount + ')</option>').join('');
-    }
-
-    async function loadUsers() {
-      const users = await api('/api/admin/users');
-      if (!users.length) {
-        document.getElementById('usersList').innerHTML = '<div style="color:var(--muted);font-size:13px;">No users yet. Create a username above to generate an Access Password.</div>';
-        return;
-      }
-      document.getElementById('usersList').innerHTML = users.map((u) => {
-        const channels = [u.telegramEnabled && u.telegramConnected ? 'Telegram' : null, u.emailEnabled && u.emailTo ? 'Email' : null].filter(Boolean).join(', ') || 'None';
-        return '<div class="user-row">' +
-          '<div><strong>@' + esc(u.username) + '</strong>' +
-            '<div style="color:var(--muted);">' + u.totalHighlights + ' highlights · ' + esc(channels) + ' · <code style="user-select:all;">' + esc(u.token) + '</code></div></div>' +
-          '<div style="display:flex;gap:6px;">' +
-            '<button data-copy-token="' + esc(u.token) + '" data-username="' + esc(u.username) + '">Copy Password</button>' +
-            '<button class="danger" data-delete-id="' + esc(u.id) + '" data-username="' + esc(u.username) + '">Remove</button>' +
-          '</div></div>';
-      }).join('');
-    }
-
-    document.getElementById('usersList').addEventListener('click', async (e) => {
-      const btn = e.target.closest('button');
-      if (!btn) return;
-      if (btn.dataset.copyToken) {
-        try {
-          await navigator.clipboard.writeText(btn.dataset.copyToken);
-          setStatus('Copied password for @' + btn.dataset.username + '.');
-        } catch {
-          setStatus('Clipboard blocked — click the code next to @' + btn.dataset.username + ' and press Cmd+C.');
-        }
-        return;
-      }
-      if (btn.dataset.deleteId) {
-        if (!confirm('Remove @' + btn.dataset.username + ' and all their synced highlights?')) return;
-        await api('/api/admin/users/' + encodeURIComponent(btn.dataset.deleteId), { method: 'DELETE' });
-        setStatus('Removed @' + btn.dataset.username + '.');
-        await loadUsers();
-      }
-    });
-
-    const freqLabels = { daily: 'every day', every_3_days: 'every 3 days', weekly: 'every week', paused: 'paused' };
-    async function saveDigestSettings() {
-      const count = Number(document.getElementById('digestCount').value);
-      const freq = document.getElementById('digestFrequency').value;
-      if (!count || count < 1 || count > 50) return;
-      try {
-        const saved = await api('/api/settings', {
-          method: 'POST',
-          body: JSON.stringify({ digestCount: count, digestFrequency: freq }),
-        });
-        setStatus(saved.digestFrequency === 'paused'
-          ? 'Scheduled digests paused.'
-          : 'Digest set to ' + saved.digestCount + ' highlights ' + (freqLabels[saved.digestFrequency] || saved.digestFrequency) + '.');
-      } catch (err) {
-        setStatus('Failed to save setting: ' + err.message);
-      }
-    }
-
-    document.getElementById('digestCount').addEventListener('change', saveDigestSettings);
-    document.getElementById('digestFrequency').addEventListener('change', saveDigestSettings);
-    document.getElementById('deliveryBtn').addEventListener('click', () => {
-      document.getElementById('deliveryPanel').classList.toggle('hidden');
-    });
-    document.getElementById('usersBtn').addEventListener('click', async () => {
-      const panel = document.getElementById('usersPanel');
-      panel.classList.toggle('hidden');
-      if (!panel.classList.contains('hidden')) await loadUsers();
-    });
-    document.getElementById('addUserBtn').addEventListener('click', async () => {
-      const input = document.getElementById('newUsername');
-      const username = input.value.trim();
-      if (!username) return;
-      try {
-        const created = await api('/api/admin/users', { method: 'POST', body: JSON.stringify({ username }) });
-        input.value = '';
-        setStatus('Created @' + created.username + '. Copy their Access Password below.');
-        await loadUsers();
-      } catch (err) { setStatus(err.message); }
-    });
-    document.getElementById('saveEmailBtn').addEventListener('click', async () => {
-      try {
-        await api('/api/settings', {
-          method: 'POST',
-          body: JSON.stringify({
-            emailEnabled: document.getElementById('emailEnabled').checked,
-            emailTo: document.getElementById('emailTo').value.trim(),
-          }),
-        });
-        setStatus('Email settings saved.');
-      } catch (err) { setStatus(err.message); }
-    });
-    document.getElementById('telegramEnabled').addEventListener('change', async (e) => {
-      await api('/api/settings', { method: 'POST', body: JSON.stringify({ telegramEnabled: e.target.checked }) });
-      setStatus('Telegram delivery ' + (e.target.checked ? 'enabled' : 'disabled') + '.');
-    });
-    document.getElementById('connectTgBtn').addEventListener('click', async () => {
-      try {
-        const info = await api('/api/telegram/link-url', { method: 'POST' });
-        window.open(info.url, '_blank');
-        document.getElementById('verifyTgBtn').classList.remove('hidden');
-        setStatus('Tap Start in Telegram, then click "I tapped Start — Verify".');
-      } catch (err) { setStatus(err.message); }
-    });
-    document.getElementById('verifyTgBtn').addEventListener('click', async () => {
-      try {
-        const res = await api('/api/telegram/verify', { method: 'POST' });
-        if (res.connected) {
-          document.getElementById('telegramState').textContent = 'Connected';
-          document.getElementById('telegramEnabled').checked = true;
-          document.getElementById('verifyTgBtn').classList.add('hidden');
-          setStatus('Telegram connected!');
-        } else {
-          setStatus('Not linked yet — make sure you tapped Start in Telegram, then try again.');
-        }
-      } catch (err) { setStatus(err.message); }
-    });
-
-    let timer;
-    document.getElementById('search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(load, 200); });
-    document.getElementById('bookFilter').addEventListener('change', load);
-    const tokenBtn = document.getElementById('tokenBtn');
-    if (tokenBtn) {
-      tokenBtn.addEventListener('click', () => {
-        const entered = prompt('Enter your Rekindle Access Password:', getToken());
-        if (entered !== null) { localStorage.setItem('rekindle_token', entered.trim()); init(); }
-      });
-    }
-    document.getElementById('digestBtn').addEventListener('click', async () => {
-      setStatus('Sending digest...');
-      try {
-        const res = await api('/api/digest/send', { method: 'POST' });
-        setStatus(res.results.length
-          ? 'Sent ' + res.highlightsSent + ' highlights: ' + res.results.map((r) => r.channel + (r.ok ? ' ok' : ' failed (' + r.error + ')')).join(', ')
-          : 'No delivery channels enabled. Click Delivery to connect Telegram or Email.');
-      } catch (e) {
-        setStatus('Failed: ' + e.message);
-      }
-    });
-    async function init() {
-      try { await Promise.all([loadMe(), loadBooks(), load()]); }
-      catch (e) { setStatus('Error: ' + e.message); }
-    }
-    init();
-  </script>
+  <script>${UI_SCRIPT}</script>
 </body>
 </html>`;
 }

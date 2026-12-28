@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,7 +20,6 @@ export interface UserRecord {
   id: string;
   username: string;
   name: string;
-  token: string;
   isAdmin: boolean;
   digestCount: number;
   digestFrequency: DigestFrequency;
@@ -28,17 +27,19 @@ export interface UserRecord {
   lastSyncAt: string | null;
   emailEnabled: boolean;
   emailTo: string | null;
+  emailVerified: boolean;
   telegramEnabled: boolean;
   telegramChatId: string | null;
   telegramLinkCode: string | null;
   createdAt: string;
 }
 
+export type CreatedUser = UserRecord & { token: string };
+
 export interface UserSummary {
   id: string;
   username: string;
   name: string;
-  token: string;
   isAdmin: boolean;
   totalBooks: number;
   totalHighlights: number;
@@ -46,6 +47,7 @@ export interface UserSummary {
   digestFrequency: DigestFrequency;
   emailEnabled: boolean;
   emailTo: string | null;
+  emailVerified: boolean;
   telegramEnabled: boolean;
   telegramConnected: boolean;
   lastSyncAt: string | null;
@@ -119,7 +121,27 @@ export interface AdminSeedOptions {
   defaultTelegramChatId?: string;
 }
 
+export interface StorageLimits {
+  maxBooks: number;
+  maxHighlights: number;
+  maxCharacters: number;
+}
+
+export class StorageLimitError extends Error {
+  constructor() {
+    super('Storage limit reached for this account');
+  }
+}
+
+export const DEFAULT_STORAGE_LIMITS: StorageLimits = {
+  maxBooks: 5_000,
+  maxHighlights: 50_000,
+  maxCharacters: 25_000_000,
+};
+
 export const ADMIN_USER_ID = 'admin';
+const EMAIL_CODE_TTL_MS = 30 * 60 * 1000;
+const EMAIL_CODE_MAX_ATTEMPTS = 5;
 export const USERNAME_RE = /^[a-z0-9_-]{2,32}$/;
 
 export function normalizeUsername(input: string): string {
@@ -138,17 +160,22 @@ export function highlightId(
     .slice(0, 24);
 }
 
-function safeTokenMatch(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+// Unsalted SHA-256 is sufficient because Access Passwords are long random strings, not user-chosen.
+function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function generateToken(): string {
+  return randomBytes(24).toString('hex');
 }
 
 export class HighlightStore {
   private readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(
+    dbPath: string,
+    private readonly limits: StorageLimits = DEFAULT_STORAGE_LIMITS,
+  ) {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -175,7 +202,7 @@ export class HighlightStore {
         id TEXT PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
         name TEXT NOT NULL,
-        token TEXT NOT NULL UNIQUE,
+        token_hash TEXT NOT NULL UNIQUE,
         is_admin INTEGER NOT NULL DEFAULT 0,
         digest_count INTEGER NOT NULL DEFAULT 3,
         digest_frequency TEXT NOT NULL DEFAULT 'daily',
@@ -183,6 +210,10 @@ export class HighlightStore {
         last_sync_at TEXT,
         email_enabled INTEGER NOT NULL DEFAULT 0,
         email_to TEXT,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        email_code TEXT,
+        email_code_expires_at TEXT,
+        email_code_attempts INTEGER NOT NULL DEFAULT 0,
         telegram_enabled INTEGER NOT NULL DEFAULT 0,
         telegram_chat_id TEXT,
         telegram_link_code TEXT UNIQUE,
@@ -200,6 +231,9 @@ export class HighlightStore {
       this.db.exec("UPDATE users SET username = LOWER(id) WHERE username IS NULL");
       this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)');
     }
+
+    if (!this.hasColumn('users', 'email_verified')) this.addEmailVerificationColumns();
+    if (this.hasColumn('users', 'token')) this.hashStoredTokens();
 
     const needsV1Migration = this.tableExists('books') && !this.hasColumn('books', 'user_id');
 
@@ -237,6 +271,34 @@ export class HighlightStore {
     `);
   }
 
+  private addEmailVerificationColumns(): void {
+    this.db.exec(`
+      BEGIN;
+      ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users ADD COLUMN email_code TEXT;
+      ALTER TABLE users ADD COLUMN email_code_expires_at TEXT;
+      ALTER TABLE users ADD COLUMN email_code_attempts INTEGER NOT NULL DEFAULT 0;
+      UPDATE users SET email_verified = 1 WHERE email_to IS NOT NULL;
+      COMMIT;
+    `);
+  }
+
+  private hashStoredTokens(): void {
+    this.db.exec('BEGIN');
+    try {
+      const rows = this.db.prepare('SELECT id, token FROM users').all() as Array<{ id: string; token: string }>;
+      this.db.exec('ALTER TABLE users RENAME COLUMN token TO token_hash');
+      const update = this.db.prepare('UPDATE users SET token_hash = ? WHERE id = ?');
+      for (const { id, token } of rows) update.run(hashToken(token), id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    // Rewrites the file so the old plaintext does not linger in free pages or the WAL.
+    this.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
+  }
+
   private migrateFromSingleUser(): void {
     const now = new Date().toISOString();
     const getMeta = (key: string): string | null => {
@@ -257,13 +319,13 @@ export class HighlightStore {
       this.db
         .prepare(`
           INSERT OR IGNORE INTO users (
-            id, username, name, token, is_admin, digest_count, digest_frequency,
+            id, username, name, token_hash, is_admin, digest_count, digest_frequency,
             last_digest_at, last_sync_at, created_at
           ) VALUES (?, 'admin', 'Admin', ?, 1, ?, 'paused', ?, ?, ?)
         `)
         .run(
           ADMIN_USER_ID,
-          randomBytes(24).toString('hex'),
+          hashToken(generateToken()),
           digestCount,
           lastDigestAt,
           lastSyncAt,
@@ -350,24 +412,24 @@ export class HighlightStore {
   ensureAdminUser(opts: AdminSeedOptions): UserRecord {
     const existing = this.getUserById(ADMIN_USER_ID);
     const now = new Date().toISOString();
-    const token = opts.token || existing?.token || randomBytes(24).toString('hex');
+    const tokenHash = hashToken(opts.token);
 
     if (!existing) {
       this.db
         .prepare(`
           INSERT INTO users (
-            id, username, name, token, is_admin, digest_count, digest_frequency, created_at
+            id, username, name, token_hash, is_admin, digest_count, digest_frequency, created_at
           ) VALUES (?, 'admin', 'Admin', ?, 1, ?, 'paused', ?)
         `)
-        .run(ADMIN_USER_ID, token, opts.defaultDigestCount ?? 3, now);
-    } else if (opts.token && opts.token !== existing.token) {
-      this.db.prepare('UPDATE users SET token = ? WHERE id = ?').run(opts.token, ADMIN_USER_ID);
+        .run(ADMIN_USER_ID, tokenHash, opts.defaultDigestCount ?? 3, now);
+    } else {
+      this.db.prepare('UPDATE users SET token_hash = ? WHERE id = ?').run(tokenHash, ADMIN_USER_ID);
     }
 
     return this.getUserById(ADMIN_USER_ID)!;
   }
 
-  createUser(usernameInput: string, nameInput?: string): UserRecord {
+  createUser(usernameInput: string, nameInput?: string): CreatedUser {
     const username = normalizeUsername(usernameInput);
     if (!USERNAME_RE.test(username)) {
       throw new Error('Username must be 2-32 lowercase letters, numbers, hyphens, or underscores');
@@ -380,19 +442,26 @@ export class HighlightStore {
     }
 
     const id = `usr_${randomBytes(6).toString('hex')}`;
-    const token = randomBytes(24).toString('hex');
+    const token = generateToken();
     const linkCode = randomBytes(6).toString('hex');
     const name = nameInput?.trim() || username;
     const now = new Date().toISOString();
 
     this.db
       .prepare(`
-        INSERT INTO users (id, username, name, token, is_admin, telegram_link_code, created_at)
+        INSERT INTO users (id, username, name, token_hash, is_admin, telegram_link_code, created_at)
         VALUES (?, ?, ?, ?, 0, ?, ?)
       `)
-      .run(id, username, name, token, linkCode, now);
+      .run(id, username, name, hashToken(token), linkCode, now);
 
-    return this.getUserById(id)!;
+    return { ...this.getUserById(id)!, token };
+  }
+
+  resetUserToken(userId: string): string | null {
+    if (userId === ADMIN_USER_ID) return null;
+    const token = generateToken();
+    const res = this.db.prepare('UPDATE users SET token_hash = ? WHERE id = ?').run(hashToken(token), userId);
+    return Number(res.changes) > 0 ? token : null;
   }
 
   deleteUser(userId: string): boolean {
@@ -409,14 +478,10 @@ export class HighlightStore {
   }
 
   getUserByToken(token: string): UserRecord | null {
-    if (!token) return null;
-    const users = this.listAllUsers();
-    for (const user of users) {
-      if (safeTokenMatch(user.token, token)) {
-        return user;
-      }
-    }
-    return null;
+    const row = this.db.prepare('SELECT * FROM users WHERE token_hash = ?').get(hashToken(token)) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapUserRow(row) : null;
   }
 
   listAllUsers(): UserRecord[] {
@@ -445,7 +510,6 @@ export class HighlightStore {
         id: u.id,
         username: u.username,
         name: u.name,
-        token: u.token,
         isAdmin: u.isAdmin,
         totalBooks: Number(row.total_books),
         totalHighlights: Number(row.total_highlights),
@@ -453,6 +517,7 @@ export class HighlightStore {
         digestFrequency: u.digestFrequency,
         emailEnabled: u.emailEnabled,
         emailTo: u.emailTo,
+        emailVerified: u.emailVerified,
         telegramEnabled: u.telegramEnabled,
         telegramConnected: Boolean(u.telegramChatId),
         lastSyncAt: u.lastSyncAt,
@@ -498,7 +563,37 @@ export class HighlightStore {
         userId,
       );
 
+    if (emailTo !== current.emailTo) {
+      this.db
+        .prepare('UPDATE users SET email_verified = 0, email_code = NULL WHERE id = ?')
+        .run(userId);
+    }
+
     return this.getUserById(userId);
+  }
+
+  createEmailCode(userId: string, now: Date = new Date()): string {
+    const code = String(randomInt(1_000_000)).padStart(6, '0');
+    const expiresAt = new Date(now.getTime() + EMAIL_CODE_TTL_MS).toISOString();
+    this.db
+      .prepare('UPDATE users SET email_code = ?, email_code_expires_at = ?, email_code_attempts = 0 WHERE id = ?')
+      .run(code, expiresAt, userId);
+    return code;
+  }
+
+  verifyEmailCode(userId: string, code: string, now: Date = new Date()): boolean {
+    const attempt = this.db
+      .prepare(`
+        UPDATE users SET email_code_attempts = email_code_attempts + 1
+        WHERE id = ? AND email_code IS NOT NULL AND email_code_expires_at > ? AND email_code_attempts < ?
+      `)
+      .run(userId, now.toISOString(), EMAIL_CODE_MAX_ATTEMPTS);
+    if (Number(attempt.changes) === 0) return false;
+
+    const verified = this.db
+      .prepare('UPDATE users SET email_verified = 1, email_code = NULL WHERE id = ? AND email_code = ?')
+      .run(userId, code);
+    return Number(verified.changes) > 0;
   }
 
   getOrCreateTelegramLinkCode(userId: string): string {
@@ -606,6 +701,7 @@ export class HighlightStore {
           }
         }
       }
+      this.assertWithinStorageLimits(userId);
       updateUserSync.run(now, userId);
       this.db.exec('COMMIT');
     } catch (err) {
@@ -621,6 +717,23 @@ export class HighlightStore {
       totalHighlights: stats.totalHighlights,
       syncedAt: now,
     };
+  }
+
+  private assertWithinStorageLimits(userId: string): void {
+    const { totalBooks, totalHighlights } = this.getStats(userId);
+    const { characters } = this.db
+      .prepare(`
+        SELECT COALESCE(SUM(LENGTH(text) + LENGTH(COALESCE(note, ''))), 0) AS characters
+        FROM highlights WHERE user_id = ?
+      `)
+      .get(userId) as { characters: number };
+    if (
+      totalBooks > this.limits.maxBooks ||
+      totalHighlights > this.limits.maxHighlights ||
+      characters > this.limits.maxCharacters
+    ) {
+      throw new StorageLimitError();
+    }
   }
 
   listHighlights(
@@ -746,7 +859,6 @@ function mapUserRow(row: Record<string, unknown>): UserRecord {
     id: String(row.id),
     username: String(row.username ?? row.id),
     name: String(row.name),
-    token: String(row.token),
     isAdmin: Number(row.is_admin) === 1,
     digestCount: Number(row.digest_count),
     digestFrequency: isDigestFrequency(rawFreq) ? rawFreq : 'daily',
@@ -754,6 +866,7 @@ function mapUserRow(row: Record<string, unknown>): UserRecord {
     lastSyncAt: row.last_sync_at === null ? null : String(row.last_sync_at),
     emailEnabled: Number(row.email_enabled) === 1,
     emailTo: row.email_to === null ? null : String(row.email_to),
+    emailVerified: Number(row.email_verified) === 1,
     telegramEnabled: Number(row.telegram_enabled) === 1,
     telegramChatId: row.telegram_chat_id === null ? null : String(row.telegram_chat_id),
     telegramLinkCode: row.telegram_link_code === null ? null : String(row.telegram_link_code),

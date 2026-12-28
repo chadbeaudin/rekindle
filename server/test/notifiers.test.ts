@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { HighlightWithBook } from '../src/db.js';
-import { EmailNotifier } from '../src/notifiers/email.js';
+import { EmailNotifier, sendEmailCode, smtpOptions } from '../src/notifiers/email.js';
 import { TelegramNotifier } from '../src/notifiers/telegram.js';
 
 const sample: HighlightWithBook[] = [
@@ -41,6 +41,23 @@ describe('notifiers', () => {
     expect(arg.from).toBe('rekindle@example.com');
     expect(arg.to).toBe('friend@example.com');
     expect(arg.html).toContain('Atomic Habits');
+  });
+
+  it('requires STARTTLS unless the connection already uses implicit TLS', () => {
+    const config = { host: 'smtp.example.com', port: 587, secure: false, user: 'u', pass: 'p', from: 'r@example.com' };
+    expect(smtpOptions(config)).toMatchObject({ secure: false, requireTLS: true });
+    expect(smtpOptions({ ...config, port: 465, secure: true })).toMatchObject({ secure: true, requireTLS: false });
+  });
+
+  it('sends the confirmation code to the address being confirmed', async () => {
+    const sendMail = vi.fn().mockResolvedValue({});
+    const config = { host: 'h', port: 587, secure: false, user: '', pass: '', from: 'rekindle@example.com' };
+    await sendEmailCode(config, 'friend@example.com', '012345', { sendMail });
+    expect(sendMail.mock.calls[0][0]).toMatchObject({
+      to: 'friend@example.com',
+      text: expect.stringContaining('012345'),
+      html: expect.stringContaining('012345'),
+    });
   });
 
   it('TelegramNotifier POSTs HTML payload to Telegram Bot API', async () => {

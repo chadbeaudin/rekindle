@@ -47,7 +47,7 @@ describe('start.sh', () => {
       DATA_DIR: tmp,
       PID_FILE: pidFile,
       LOG_FILE: logFile,
-      API_TOKEN: '',
+      API_TOKEN: 'start-script-test-token',
     };
 
     const out1 = execFileSync(START_SCRIPT, { env, encoding: 'utf8' });

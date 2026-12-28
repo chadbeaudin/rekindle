@@ -1,9 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ADMIN_USER_ID, HighlightStore } from '../src/db.js';
+import { ADMIN_USER_ID, HighlightStore, StorageLimitError } from '../src/db.js';
 
 describe('HighlightStore', () => {
   let store: HighlightStore;
@@ -148,6 +148,97 @@ describe('HighlightStore', () => {
       expect(resync.highlightsAdded).toBe(0);
       expect(resync.totalHighlights).toBe(1);
       upgraded.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires the current, unexpired code to verify an email and resets when the address changes', () => {
+    const alex = store.createUser('Alex');
+    store.updateUserSettings(alex.id, { emailTo: 'alex@example.com' });
+    const now = new Date('2026-01-01T08:00:00Z');
+    const code = store.createEmailCode(alex.id, now);
+    expect(code).toMatch(/^\d{6}$/);
+
+    expect(store.verifyEmailCode(alex.id, code, new Date('2026-01-01T08:31:00Z'))).toBe(false);
+    expect(store.verifyEmailCode(alex.id, code, now)).toBe(true);
+    expect(store.verifyEmailCode(alex.id, code, now)).toBe(false);
+    expect(store.getUserById(alex.id)?.emailVerified).toBe(true);
+
+    expect(store.updateUserSettings(alex.id, { digestCount: 5 })?.emailVerified).toBe(true);
+    expect(store.updateUserSettings(alex.id, { emailTo: 'new@example.com' })?.emailVerified).toBe(false);
+  });
+
+  it('does not let a code sent to one address verify another', () => {
+    const alex = store.createUser('Alex');
+    store.updateUserSettings(alex.id, { emailTo: 'mine@example.com' });
+    const code = store.createEmailCode(alex.id);
+    store.updateUserSettings(alex.id, { emailTo: 'victim@example.com' });
+    expect(store.verifyEmailCode(alex.id, code)).toBe(false);
+  });
+
+  it('locks an email code after five wrong attempts', () => {
+    const alex = store.createUser('Alex');
+    store.updateUserSettings(alex.id, { emailTo: 'alex@example.com' });
+    const code = store.createEmailCode(alex.id);
+    for (let i = 0; i < 5; i += 1) expect(store.verifyEmailCode(alex.id, 'wrong')).toBe(false);
+    expect(store.verifyEmailCode(alex.id, code)).toBe(false);
+  });
+
+  it('rolls back a sync that exceeds any storage limit', () => {
+    const limited = new HighlightStore(':memory:', { maxBooks: 1, maxHighlights: 2, maxCharacters: 10 });
+    limited.ensureAdminUser({ token: 'admin-token' });
+    const book = (asin: string, ...texts: string[]) => ({
+      asin,
+      title: 'T',
+      author: 'A',
+      highlights: texts.map((text) => ({ text })),
+    });
+
+    limited.syncBooks(ADMIN_USER_ID, [book('B1', 'one')]);
+    for (const books of [[book('B2')], [book('B1', 'a', 'b')], [book('B1', 'way too long')]]) {
+      expect(() => limited.syncBooks(ADMIN_USER_ID, books)).toThrow(StorageLimitError);
+    }
+    expect(limited.getStats(ADMIN_USER_ID)).toMatchObject({ totalBooks: 1, totalHighlights: 1 });
+    limited.close();
+  });
+
+  it('upgrades plaintext passwords to hashes, keeping logins, data, and existing email delivery', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rekindle-hash-'));
+    const dbPath = join(dir, 'v2.db');
+    const plaintext = 'c0ffee'.repeat(8);
+    try {
+      const old = new DatabaseSync(dbPath);
+      old.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE users (
+          id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+          is_admin INTEGER NOT NULL DEFAULT 0, digest_count INTEGER NOT NULL DEFAULT 3,
+          digest_frequency TEXT NOT NULL DEFAULT 'daily', last_digest_at TEXT, last_sync_at TEXT,
+          email_enabled INTEGER NOT NULL DEFAULT 0, email_to TEXT, telegram_enabled INTEGER NOT NULL DEFAULT 0,
+          telegram_chat_id TEXT, telegram_link_code TEXT UNIQUE, created_at TEXT NOT NULL
+        );
+        CREATE TABLE books (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, asin TEXT NOT NULL, title TEXT NOT NULL,
+          author TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (user_id, asin)
+        );
+        INSERT INTO users (id, username, name, token, email_enabled, email_to, created_at)
+        VALUES ('usr_1', 'chad', 'chad', '${plaintext}', 1, 'chad@example.com', '2026-01-01T00:00:00Z');
+        INSERT INTO books VALUES ('usr_1', 'B001', 'Dune', 'Frank Herbert', '2026-01-01T00:00:00Z');
+      `);
+      old.close();
+
+      const upgraded = new HighlightStore(dbPath);
+      expect(upgraded.getUserByToken(plaintext)).toMatchObject({ id: 'usr_1', emailVerified: true });
+      expect(upgraded.getStats('usr_1').totalBooks).toBe(1);
+      for (const file of readdirSync(dir)) {
+        expect(readFileSync(join(dir, file)).includes(plaintext)).toBe(false);
+      }
+      upgraded.close();
+
+      const reopened = new HighlightStore(dbPath);
+      expect(reopened.getUserByToken(plaintext)?.id).toBe('usr_1');
+      reopened.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_USER_ID, HighlightStore, type HighlightWithBook } from '../src/db.js';
+import type { AppConfig } from '../src/config.js';
 import {
+  buildNotifiersForUser,
   formatHtmlEmail,
   formatPlainText,
   formatTelegramMessages,
@@ -102,5 +104,28 @@ describe('runDigest', () => {
     const result = await runDigest(store, ADMIN_USER_ID, [failNotifier], 2);
     expect(result.highlightsSent).toBe(0);
     expect(store.listHighlights(ADMIN_USER_ID).every((h) => h.sendCount === 0)).toBe(true);
+  });
+});
+
+describe('buildNotifiersForUser', () => {
+  it('delivers email only to a confirmed address', () => {
+    const store = new HighlightStore(':memory:');
+    store.ensureAdminUser({ token: 't' });
+    const config: AppConfig = {
+      port: 0,
+      apiToken: 't',
+      dbPath: ':memory:',
+      digestCron: '0 8 * * *',
+      digestCount: 3,
+      digestFrequency: 'daily',
+      email: { host: 'smtp.test', port: 587, secure: false, user: '', pass: '', from: 'a@b.com' },
+    };
+    const { id } = store.createUser('alex');
+    const unconfirmed = store.updateUserSettings(id, { emailEnabled: true, emailTo: 'alex@example.com' })!;
+    expect(buildNotifiersForUser(config, unconfirmed)).toHaveLength(0);
+
+    store.verifyEmailCode(id, store.createEmailCode(id));
+    expect(buildNotifiersForUser(config, store.getUserById(id)!).map((n) => n.name)).toEqual(['email']);
+    store.close();
   });
 });
