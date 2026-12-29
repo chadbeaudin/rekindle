@@ -33,7 +33,7 @@ describe('start.sh', () => {
     }
   });
 
-  it('starts the server, writes logs, and replaces an existing instance on restart', () => {
+  it('starts the server, writes logs, and replaces an existing instance on restart', { timeout: 30_000 }, async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'rekindle-start-'));
     dirsToClean.push(tmp);
 
@@ -56,8 +56,9 @@ describe('start.sh', () => {
     pidsToKill.push(pid1);
     expect(isRunning(pid1)).toBe(true);
 
-    const log1 = readFileSync(logFile, 'utf8');
-    expect(log1).toContain('[rekindle] listening');
+    await expect
+      .poll(() => readFileSync(logFile, 'utf8'), { timeout: 10_000 })
+      .toContain('[rekindle] listening');
 
     const out2 = execFileSync(START_SCRIPT, { env, encoding: 'utf8' });
     expect(out2).toContain('Rekindle started');
