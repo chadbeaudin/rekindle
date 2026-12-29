@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Rekindle",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Syncs your Kindle highlights from read.amazon.com/notebook to your self-hosted Rekindle server.",
   "permissions": ["alarms", "storage"],
   "host_permissions": ["https://read.amazon.com/*"],
